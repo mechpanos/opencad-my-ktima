@@ -14,6 +14,14 @@ pub struct Document {
     pub url: String,
 }
 
+/// A decision's diagram, fitted to the national grid: an image to lay
+/// under the drawing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Background {
+    pub title: String,
+    pub url: String,
+}
+
 /// What was found for one parcel.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Found {
@@ -23,6 +31,7 @@ pub struct Found {
     /// The table: what a rule is called, and what it says.
     pub rows: Vec<Vec<String>>,
     pub documents: Vec<Document>,
+    pub backgrounds: Vec<Background>,
 }
 
 /// Look up the planning rules at a parcel and show them. `code` of `None`
@@ -96,6 +105,7 @@ pub fn run(host: &Host, code: Option<String>, get: &dyn Fn(&str) -> Result<Strin
             summary,
             rows: rows(&rules),
             documents,
+            backgrounds: backgrounds(&hits),
         },
     );
 }
@@ -149,6 +159,36 @@ fn documents(hits: &[Hit]) -> Vec<Document> {
         }
     }
     out
+}
+
+/// The diagrams among some hits that can be laid under a drawing, the most
+/// detailed first.
+pub fn backgrounds(hits: &[Hit]) -> Vec<Background> {
+    let mut found: Vec<(u64, Background)> = Vec::new();
+    for hit in hits.iter().filter(|h| h.source == Source::Diagrams) {
+        let value = |key: &str| hit.values.iter().find(|(k, _)| k.contains(key)).map(|(_, v)| v.as_str());
+        let Some((_, url)) = hit.files.iter().find(|(name, _)| name.contains("Γεωαναφ")) else {
+            continue;
+        };
+        if found.iter().any(|(_, b)| &b.url == url) {
+            continue;
+        }
+        let scale: u64 = value("Κλίμακα").and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+        let mut title = hit.decision.as_ref().map(|d| d.issue.clone()).unwrap_or_default();
+        if scale > 0 {
+            title.push_str(&format!(" · 1:{scale}"));
+        }
+        if let Some(rms) = value("RMS") {
+            title.push_str(&format!(" · RMS {rms} μ."));
+        }
+        if let Some(subject) = hit.decision.as_ref().map(|d| d.subject.as_str()).filter(|s| !s.is_empty()) {
+            title.push_str(&format!(" · {subject}"));
+        }
+        // A diagram of unknown scale goes last.
+        found.push((if scale == 0 { u64::MAX } else { scale }, Background { title: shorten(&title, 100), url: url.clone() }));
+    }
+    found.sort_by_key(|(scale, _)| *scale);
+    found.into_iter().map(|(_, b)| b).collect()
 }
 
 /// A decision in one line: its issue, what kind of act it is, what about.
@@ -227,6 +267,30 @@ mod tests {
         assert!(documents[0].title.starts_with("ΦΕΚ 769Δ/2003"));
         assert_eq!(documents[1].title, "Πρωτότυπο Διάγραμμα 769Δ/2003, κλ. 1:1000");
         assert_eq!(documents[1].url, "https://example.test/raw.jpg");
+    }
+
+    #[test]
+    fn the_diagrams_to_lay_under_a_drawing_come_most_detailed_first() {
+        let diagram = |issue: &str, scale: &str, file: &str| {
+            hit(
+                Source::Diagrams,
+                "Περιγράμματα Διαγραμμάτων",
+                &[("Κλίμακα", scale), ("RMS Γεωαναφ ΕΓΣΑ87 (m)", "0.29")],
+                issue,
+                &[("Γεωαναφ. Διαγρ. (ΕΓΣΑ87)", file), ("Πρωτότυπο Διάγραμμα", "https://example.test/raw.tif")],
+            )
+        };
+        let hits = [
+            diagram("598Δ/1988", "5000", "https://example.test/b.tif"),
+            diagram("769Δ/2003", "1000", "https://example.test/a.tif"),
+            diagram("769Δ/2003", "1000", "https://example.test/a.tif"),
+            hit(Source::TownPlans, "Κάλυψη", &[], "769Δ/2003", &[("Γεωαναφ. Διαγρ. (ΕΓΣΑ87)", "https://example.test/c.tif")]),
+        ];
+        let found = backgrounds(&hits);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].url, "https://example.test/a.tif");
+        assert!(found[0].title.starts_with("769Δ/2003 · 1:1000 · RMS 0.29 μ."), "{}", found[0].title);
+        assert_eq!(found[1].url, "https://example.test/b.tif");
     }
 
     #[test]

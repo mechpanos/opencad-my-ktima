@@ -8,7 +8,9 @@
 //! Two crates: `ktima-engine` knows codes, queries and geometry and never
 //! touches the network or the CAD; this one fetches, and draws.
 
+mod background;
 mod cmd;
+mod convert;
 mod draw;
 mod help;
 mod host;

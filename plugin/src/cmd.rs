@@ -7,6 +7,7 @@
 //! | `KTM_WINDOW [x,y x,y]` | draws every parcel touching a window |
 //! | `KTM_ZONES [codes]` | checks parcels against the forest map, Natura and archaeological zones, and draws the zones found |
 //! | `KTM_PLAN [code]` | shows the planning rules at a parcel: land use, building terms, decisions |
+//! | `KTM_BG [code]` | lays a decision's georeferenced diagram under the drawing |
 //! | `KTM_PANEL` | shows the list of the drawing's parcels |
 //! | `KTM_SET [key value]` | changes a setting; opens the settings dialog when bare |
 //! | `KTM_INFO` | lists the commands and the current settings |
@@ -37,6 +38,14 @@ pub fn dispatch(host: &mut dyn HostApi, cmd: &str) -> bool {
         "KTM_PANEL" => crate::panel::show(host),
         "KTM_ZONES" => zones(host, tail),
         "KTM_PLAN" => plan(host, tail),
+        "KTM_BG" => {
+            // A number typed last picks the diagram outright, counted as the
+            // window lists them — which is also how a script drives it.
+            let (tail, number) = trailing_number(tail);
+            if let Ok(code) = code_or_none(host, tail) {
+                crate::background::command(host, code, number);
+            }
+        }
         "KTM_KAEK" => by_code(host, tail),
         // Coordinates typed after the name answer the prompts outright, so the
         // command needs no click — which is also how a script drives it.
@@ -189,20 +198,42 @@ fn zones(host: &mut dyn HostApi, tail: &str) {
     }
 }
 
-fn plan(host: &mut dyn HostApi, tail: &str) {
-    let code = if tail.is_empty() {
-        None
-    } else {
-        match kaek::normalize(tail) {
-            Some(code) => Some(code),
-            None => {
-                host.push_error(&format!(
-                    "My Ktima: το «{tail}» δεν είναι ΚΑΕΚ γεωτεμαχίου (12 ψηφία, ή 5 ψηφία + ΕΚ + 5 ψηφία)."
-                ));
-                return;
-            }
+/// Split a small whole number off the end of what was typed: `CODE 2`, or
+/// `2` alone. A code typed in groups — `06 069 02 03 004` — ends in a small
+/// number too, so the number counts only when what stands before it is in
+/// one piece.
+fn trailing_number(tail: &str) -> (&str, Option<usize>) {
+    let last = tail.split_whitespace().next_back().unwrap_or("");
+    let rest = tail[..tail.len() - last.len()].trim_end();
+    match last.parse::<usize>() {
+        Ok(n) if last.len() <= 3 && n >= 1 && !rest.contains(char::is_whitespace) => (rest, Some(n)),
+        _ => (tail, None),
+    }
+}
+
+/// The one code typed after a command, if any. `Err` when what was typed is
+/// not a code; the user has been told.
+fn code_or_none(host: &mut dyn HostApi, tail: &str) -> Result<Option<String>, ()> {
+    if tail.is_empty() {
+        return Ok(None);
+    }
+    match kaek::normalize(tail) {
+        Some(code) => Ok(Some(code)),
+        None => {
+            host.push_error(&format!(
+                "My Ktima: το «{tail}» δεν είναι ΚΑΕΚ γεωτεμαχίου (12 ψηφία, ή 5 ψηφία + ΕΚ + 5 ψηφία)."
+            ));
+            Err(())
         }
+    }
+}
+
+fn plan(host: &mut dyn HostApi, tail: &str) {
+    let Ok(code) = code_or_none(host, tail) else {
+        return;
     };
+    // With no code typed, the parcel the list is on is the one meant.
+    let code = code.or_else(crate::panel::picked);
     match host.plugin_request_sender() {
         Some(sender) => work::spawn_plan(sender, code),
         None => no_channel(host),
@@ -378,7 +409,7 @@ fn describe(s: &Settings) -> String {
 fn info(host: &mut dyn HostApi) {
     host.push_info(
         "My Ktima — εντολές: KTM_KAEK [ΚΑΕΚ…] · KTM_POINT (σημείο μέσα στο γεωτεμάχιο) · \
-         KTM_WINDOW (δύο γωνίες) · KTM_ZONES [ΚΑΕΚ…] (δασικά, Natura, αρχαιολογικά) · KTM_PLAN [ΚΑΕΚ] (πολεοδομικά στοιχεία) · KTM_PANEL (λίστα γεωτεμαχίων) · KTM_SET [LAYER|TEXT|LABEL|MAX|URL τιμή] · KTM_HELP (βοήθεια).",
+         KTM_WINDOW (δύο γωνίες) · KTM_ZONES [ΚΑΕΚ…] (δασικά, Natura, αρχαιολογικά) · KTM_PLAN [ΚΑΕΚ] (πολεοδομικά στοιχεία) · KTM_BG [ΚΑΕΚ] (υπόβαθρο διαγράμματος) · KTM_PANEL (λίστα γεωτεμαχίων) · KTM_SET [LAYER|TEXT|LABEL|MAX|URL τιμή] · KTM_HELP (βοήθεια).",
     );
     let settings = state::settings().clone();
     host.push_info(&describe(&settings));
@@ -391,6 +422,16 @@ fn info(host: &mut dyn HostApi) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_small_number_typed_last_is_a_choice_and_a_code_is_not() {
+        assert_eq!(trailing_number("060690203004 2"), ("060690203004", Some(2)));
+        assert_eq!(trailing_number("3"), ("", Some(3)));
+        assert_eq!(trailing_number("060690203004"), ("060690203004", None));
+        assert_eq!(trailing_number("06 069 02 03 004"), ("06 069 02 03 004", None));
+        assert_eq!(trailing_number(""), ("", None));
+        assert_eq!(trailing_number("0"), ("0", None));
+    }
 
     #[test]
     fn one_code_typed_in_groups_is_one_code() {

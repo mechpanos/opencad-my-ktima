@@ -108,7 +108,9 @@ impl Host {
             label: label.to_string(),
         });
         let added = match self.send(PluginRequest::AddEntities(entities)) {
-            Some(PluginResponse::Handles(handles)) => handles.len(),
+            // The host answers with a handle for each entity, and a null
+            // one for each it refused.
+            Some(PluginResponse::Handles(handles)) => handles.iter().filter(|h| !h.is_null()).count(),
             _ => 0,
         };
         self.send(PluginRequest::EndUndoGroup);
@@ -129,6 +131,20 @@ impl Host {
     /// command of this plugin is not known to the host here and is refused.
     pub fn command(&self, line: &str) {
         self.send(PluginRequest::ExecuteCommand(line.to_string()));
+    }
+
+    /// The folder the drawing is saved in. `None` for a drawing not saved
+    /// yet.
+    pub fn document_folder(&self) -> Option<std::path::PathBuf> {
+        let Some(PluginResponse::TabId(tab_id)) = self.send(PluginRequest::GetTabId) else {
+            return None;
+        };
+        match self.send(PluginRequest::DocumentPath { tab_id })? {
+            PluginResponse::DocumentPath(Some(path)) => {
+                crate::background::folder_of(std::path::Path::new(&path))
+            }
+            _ => None,
+        }
     }
 
     /// Bring a panel into view.

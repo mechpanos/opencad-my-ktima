@@ -1,6 +1,6 @@
 //! Parcels as drawing entities, and reading back the ones already drawn.
 
-use ocs_plugin_api::host::acadrust::entities::{LwPolyline, LwVertex, Text};
+use ocs_plugin_api::host::acadrust::entities::{ImageDisplayFlags, LwPolyline, LwVertex, RasterImage, Text};
 use ocs_plugin_api::host::acadrust::types::{Vector2, Vector3};
 use ocs_plugin_api::host::{EntityType, ExtendedDataRecord, Handle, XDataValue};
 
@@ -20,6 +20,9 @@ const KIND_LABEL: &str = "LABEL";
 const KIND_ZONE: &str = "ZONE";
 /// First XDATA value of the category written inside a forest polygon.
 const KIND_ZONE_LABEL: &str = "ZONE_LABEL";
+/// First XDATA value of a diagram laid under the drawing. The value after
+/// it is the address the image was fetched from.
+const KIND_BACKGROUND: &str = "BACKGROUND";
 
 /// The entities that draw one parcel: a closed polyline per ring, and the
 /// code written inside the largest one when `label` is set.
@@ -323,6 +326,49 @@ pub fn zone_words(kind: Kind, code: &str) -> String {
     }
 }
 
+/// The image entity that shows a georeferenced file at its own place.
+pub fn background_entity(
+    path: &str,
+    placement: &ktima_engine::geotiff::Placement,
+    layer: &str,
+    url: &str,
+) -> EntityType {
+    let [across, down] = placement.pixels;
+    let mut e = RasterImage::new(
+        path,
+        Vector3::new(placement.lower_left[0], placement.lower_left[1], 0.0),
+        across as f64,
+        down as f64,
+    );
+    // One pixel across, and one pixel up, on the ground.
+    e.u_vector = Vector3::new(placement.pixel[0], 0.0, 0.0);
+    e.v_vector = Vector3::new(0.0, placement.pixel[1], 0.0);
+    e.flags = ImageDisplayFlags::SHOW_IMAGE
+        | ImageDisplayFlags::SHOW_NOT_ALIGNED
+        | ImageDisplayFlags::USE_CLIPPING_BOUNDARY;
+    e.common.layer = layer.to_string();
+    let mut record = ExtendedDataRecord::new(XDATA_APP);
+    record.add_value(XDataValue::String(KIND_BACKGROUND.to_string()));
+    record.add_value(XDataValue::String(url.to_string()));
+    e.common.extended_data.upsert_record(record);
+    EntityType::RasterImage(e)
+}
+
+/// The addresses of the diagrams already laid under the drawing.
+pub fn background_urls(entities: &[EntityType]) -> Vec<String> {
+    entities
+        .iter()
+        .filter_map(|entity| {
+            let record = entity.common().extended_data.get_record(XDATA_APP)?;
+            let mut strings = record.values.iter().filter_map(|v| match v {
+                XDataValue::String(s) => Some(s.as_str()),
+                _ => None,
+            });
+            (strings.next()? == KIND_BACKGROUND).then(|| strings.next().map(str::to_string)).flatten()
+        })
+        .collect()
+}
+
 /// An area the way a Greek drawing writes it: `618.721 τ.μ.`
 pub fn area_text(m2: f64) -> String {
     let whole = m2.round().abs() as u64;
@@ -492,5 +538,26 @@ mod tests {
         let [forest, natura, archaeology] = findings(&parcel().rings, &zones);
         assert_eq!(forest, ["ΑΑ", "ΔΑ"]);
         assert!(natura.is_empty() && archaeology.is_empty());
+    }
+
+    #[test]
+    fn a_diagram_is_an_image_at_its_own_place_and_remembers_where_it_came_from() {
+        let placement = ktima_engine::geotiff::Placement {
+            pixels: [200, 100],
+            lower_left: [274000.0, 4173000.0],
+            pixel: [0.5, 0.5],
+        };
+        let entity = background_entity("/tmp/a.tif", &placement, "ΥΠΟΒΑΘΡΑ", "https://example.test/a.tif");
+        let EntityType::RasterImage(image) = &entity else {
+            panic!("expected an image")
+        };
+        assert_eq!(image.file_path, "/tmp/a.tif");
+        assert_eq!((image.insertion_point.x, image.insertion_point.y), (274000.0, 4173000.0));
+        assert_eq!((image.width(), image.height()), (100.0, 50.0));
+        assert_eq!(image.common.layer, "ΥΠΟΒΑΘΡΑ");
+        assert_eq!(background_urls(std::slice::from_ref(&entity)), ["https://example.test/a.tif"]);
+        // It is neither a parcel nor a zone.
+        assert!(drawn(std::slice::from_ref(&entity)).is_empty());
+        assert!(drawn_zones(std::slice::from_ref(&entity)).is_empty());
     }
 }

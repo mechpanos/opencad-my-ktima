@@ -40,6 +40,7 @@ impl CadModule for KtimaModule {
                     tools: vec![
                         RibbonItem::LargeTool(tool("KTM_ZONES", "Έλεγχος ζωνών", "◈")),
                         RibbonItem::LargeTool(tool("KTM_PLAN", "Πολεοδομικά", "§")),
+                        RibbonItem::LargeTool(tool("KTM_BG", "Υπόβαθρο", "▦")),
                     ],
                 },
                 RibbonGroup {

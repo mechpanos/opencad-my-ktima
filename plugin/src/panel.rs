@@ -25,7 +25,7 @@ use ktima_engine::{geom, wgs84};
 
 use crate::draw::{self, Drawn, DrawnZone};
 use crate::host::{self, Host};
-use crate::plan::Found;
+use crate::plan::{Background, Found};
 
 pub const PANEL_ID: &str = "myktima_parcels";
 const TITLE: &str = "My Ktima";
@@ -190,6 +190,7 @@ fn layout() -> PanelDef {
                     default_index: 0,
                 },
                 DialogControl::row(vec![button(PLAN_OPEN, "Άνοιγμα εγγράφου", None)]),
+                DialogControl::row(vec![button("ktm_background", "Υπόβαθρο διαγράμματος…", Some("KTM_BG"))]),
             ],
             collapsed: false,
         })
@@ -507,6 +508,39 @@ fn ask_admin(host: &Host) {
     }
 }
 
+/// The parcel a command is about: the one with this code, or — when none
+/// is given — the one the panel is on, or the drawing's only one. The error
+/// is a sentence for the user, less its opening.
+pub fn chosen(code: Option<&str>) -> Result<Drawn, String> {
+    with_state(|state| match code {
+        Some(code) => state.parcels.iter().find(|p| p.kaek == code).cloned().ok_or_else(|| {
+            format!("το γεωτεμάχιο {code} δεν είναι στο σχέδιο. Φέρτε το πρώτα με KTM_KAEK.")
+        }),
+        None => state
+            .picked
+            .as_ref()
+            .and_then(|code| state.parcels.iter().find(|p| &p.kaek == code))
+            .or(state.parcels.first())
+            .cloned()
+            .ok_or_else(|| {
+                "το σχέδιο δεν έχει γεωτεμάχια. Φέρτε πρώτα ένα με ΚΑΕΚ, σημείο ή παράθυρο.".to_string()
+            }),
+    })
+}
+
+/// The code of the parcel the panel is on.
+pub fn picked() -> Option<String> {
+    with_state(|state| state.picked.clone())
+}
+
+/// The diagrams the last planning lookup found for this parcel, if it was
+/// about this parcel.
+pub fn known_backgrounds(kaek: &str) -> Option<Vec<Background>> {
+    with_state(|state| {
+        state.plan.as_ref().filter(|plan| plan.kaek == kaek).map(|plan| plan.backgrounds.clone())
+    })
+}
+
 /// Write the planning rules just looked up into the panel and bring the
 /// panel into view.
 pub fn show_plan(host: &Host, found: Found) {
@@ -655,7 +689,7 @@ mod tests {
         // The host keeps the user's place in a panel only while the panel
         // it is told about does not change.
         assert_eq!(layout(), layout());
-        assert_eq!(button_labels().len(), 11);
+        assert_eq!(button_labels().len(), 12);
     }
 
     #[test]
@@ -762,6 +796,7 @@ mod tests {
                 crate::plan::Document { title: "ΦΕΚ 769Δ/2003".into(), url: "https://example.test/a".into() },
                 crate::plan::Document { title: "ΦΕΚ 63Α/1940".into(), url: "https://example.test/b".into() },
             ],
+            backgrounds: Vec::new(),
         };
         let values = plan_values(Some(&found), 1);
         assert_eq!(text(&values, PLAN_TITLE), "151775402005 · 8 ρυθμίσεις, 2 έγγραφα");

@@ -56,6 +56,12 @@ fn path() -> Option<PathBuf> {
     Some(base.join("OpenCADStudio").join("myktima.conf"))
 }
 
+/// The host's configuration folder, for files that have nowhere better to
+/// live.
+pub fn folder() -> Option<PathBuf> {
+    path().and_then(|p| p.parent().map(|d| d.to_path_buf()))
+}
+
 /// Read the saved settings; anything missing or unreadable keeps its default.
 pub fn load() -> Settings {
     path()

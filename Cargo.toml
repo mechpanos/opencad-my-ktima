@@ -6,3 +6,12 @@ members = ["engine", "plugin"]
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-only"
+
+# Decoding a diagram is thousands of JPEG tiles; unoptimised, that is a wait
+# of a minute even in a development build.
+[profile.dev.package.jpeg-decoder]
+opt-level = 3
+[profile.dev.package.jpeg-encoder]
+opt-level = 3
+[profile.dev.package.ocs-myktima]
+opt-level = 2

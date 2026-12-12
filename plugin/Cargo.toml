@@ -20,3 +20,8 @@ ocs_plugin_api = { path = "../../OpenCADStudio/crates/ocs_plugin_api", features 
 
 # The same HTTP client the host uses, with the system's certificate store.
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
+# The diagrams of the planning decisions come as TIFFs of JPEG tiles, a kind
+# the host does not read. They are decoded here tile by tile and written out
+# as one plain JPEG.
+jpeg-decoder = { version = "0.3", default-features = false }
+jpeg-encoder = "0.6"

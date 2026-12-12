@@ -9,6 +9,7 @@
 
 pub mod admin;
 pub mod geom;
+pub mod geotiff;
 pub mod kaek;
 pub mod planning;
 pub mod service;
