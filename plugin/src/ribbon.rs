@@ -40,6 +40,7 @@ impl CadModule for KtimaModule {
                     tools: vec![
                         RibbonItem::LabeledTool(tool("KTM_SET", "Ρυθμίσεις", "⚙")),
                         RibbonItem::LabeledTool(tool("KTM_INFO", "Πληροφορίες", "i")),
+                        RibbonItem::LabeledTool(tool("KTM_HELP", "Βοήθεια", "?")),
                     ],
                 },
             ]

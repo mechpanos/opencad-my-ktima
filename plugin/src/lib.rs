@@ -10,6 +10,7 @@
 
 mod cmd;
 mod draw;
+mod help;
 mod host;
 mod http;
 mod panel;

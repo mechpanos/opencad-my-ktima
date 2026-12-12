@@ -46,6 +46,7 @@ const ROW_BY_CODE: u64 = 2;
 const ROW_BY_POINT: u64 = 3;
 const ROW_BY_WINDOW: u64 = 4;
 const ROW_REFRESH: u64 = 5;
+const ROW_HELP: u64 = 6;
 /// A parcel's rows are numbered from its key times this, so that they stay
 /// the same rows — open or closed — from one reading to the next.
 const ROWS_PER_PARCEL: u64 = 16;
@@ -298,6 +299,7 @@ fn rows(
         roots.push(put(&mut rows, id, leaf(label, Some(command)), Some(Node::Command(command))));
     }
     roots.push(put(&mut rows, ROW_REFRESH, leaf("Ανανέωση λίστας", Some("refresh")), Some(Node::Refresh)));
+    roots.push(put(&mut rows, ROW_HELP, leaf("Βοήθεια", Some("KTM_HELP")), Some(Node::Command("KTM_HELP"))));
 
     for parcel in parcels {
         let base = parcel.key() * ROWS_PER_PARCEL;
@@ -413,7 +415,8 @@ mod tests {
         assert_eq!(surface.rows[&StableId(ROW_SUMMARY)].label, "Κανένα γεωτεμάχιο στο σχέδιο");
         assert_eq!(nodes[&ROW_BY_CODE], Node::Command("KTM_KAEK"));
         assert_eq!(nodes[&ROW_REFRESH], Node::Refresh);
-        assert_eq!(surface.roots.len(), 5);
+        assert_eq!(nodes[&ROW_HELP], Node::Command("KTM_HELP"));
+        assert_eq!(surface.roots.len(), 6);
     }
 
     #[test]

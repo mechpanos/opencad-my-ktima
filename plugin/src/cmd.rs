@@ -8,6 +8,7 @@
 //! | `KTM_PANEL` | shows the list of the drawing's parcels |
 //! | `KTM_SET [key value]` | changes a setting; opens the settings dialog when bare |
 //! | `KTM_INFO` | lists the commands and the current settings |
+//! | `KTM_HELP` | opens the help window |
 
 use ocs_plugin_api::dialog::{DialogControl, DialogDef, DialogResponse, DialogValue};
 use ocs_plugin_api::host::HostApi;
@@ -47,8 +48,9 @@ pub fn dispatch(host: &mut dyn HostApi, cmd: &str) -> bool {
         },
         "KTM_SET" => set(host, tail),
         "KTM_INFO" => info(host),
+        "KTM_HELP" => crate::help::show(host),
         other => host.push_error(&format!(
-            "Άγνωστη εντολή My Ktima: {other}. Δείτε τις διαθέσιμες με KTM_INFO."
+            "Άγνωστη εντολή My Ktima: {other}. Δείτε τις διαθέσιμες με KTM_HELP."
         )),
     }
     true
@@ -331,7 +333,7 @@ fn describe(s: &Settings) -> String {
 fn info(host: &mut dyn HostApi) {
     host.push_info(
         "My Ktima — εντολές: KTM_KAEK [ΚΑΕΚ…] · KTM_POINT (σημείο μέσα στο γεωτεμάχιο) · \
-         KTM_WINDOW (δύο γωνίες) · KTM_PANEL (λίστα γεωτεμαχίων) · KTM_SET [LAYER|TEXT|LABEL|MAX|URL τιμή].",
+         KTM_WINDOW (δύο γωνίες) · KTM_PANEL (λίστα γεωτεμαχίων) · KTM_SET [LAYER|TEXT|LABEL|MAX|URL τιμή] · KTM_HELP (βοήθεια).",
     );
     let settings = state::settings().clone();
     host.push_info(&describe(&settings));

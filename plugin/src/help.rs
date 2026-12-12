@@ -1,0 +1,184 @@
+//! The help window: how the add-on is used, in the editor itself.
+//!
+//! Everything the add-on can do is described here, and nowhere else in the
+//! program: a command that is added gets its paragraph in this file. A test
+//! holds that to account — every button of the ribbon must be named below.
+
+use ocs_plugin_api::dialog::{DialogControl, DialogDef, TextStyle};
+use ocs_plugin_api::host::HostApi;
+
+/// One piece of the help text.
+enum Part {
+    /// The title of a section.
+    Heading(&'static str),
+    /// A paragraph.
+    Text(&'static str),
+    /// A command, a button or a row of the list, and what it does.
+    Item(&'static str, &'static str),
+    /// Small print.
+    Note(&'static str),
+}
+
+use Part::{Heading, Item, Note, Text};
+
+const HELP: &[Part] = &[
+    Text(
+        "Το My Ktima φέρνει τα γεωτεμάχια του Κτηματολογίου μέσα στο σχέδιο, σε ΕΓΣΑ87. \
+         Κάθε γεωτεμάχιο σχεδιάζεται ως κλειστή πολυγραμμή με τον ΚΑΕΚ γραμμένο μέσα της.",
+    ),
+    Heading("Γρήγορη εκκίνηση"),
+    Text(
+        "1. Ανοίξτε ή ξεκινήστε ένα σχέδιο σε ΕΓΣΑ87.\n\
+         2. Πατήστε «Με ΚΑΕΚ» στην καρτέλα My Ktima και γράψτε έναν ΚΑΕΚ, π.χ. 060690203004.\n\
+         3. Το γεωτεμάχιο σχεδιάζεται στο επίπεδο «ΚΤΗΜΑΤΟΛΟΓΙΟ». Κάντε ZOOM EXTENTS αν δεν το βλέπετε.\n\
+         4. Πατήστε «Λίστα» για να δείτε όλα τα γεωτεμάχια του σχεδίου σε πλαϊνό παράθυρο.",
+    ),
+    Heading("Λήψη γεωτεμαχίων"),
+    Item(
+        "Με ΚΑΕΚ — KTM_KAEK",
+        "Σχεδιάζει τα γεωτεμάχια με τους ΚΑΕΚ που δίνετε. Περισσότεροι από ένας χωρίζονται με κόμμα. \
+         Από τη γραμμή εντολών: KTM_KAEK 060690203004.",
+    ),
+    Item(
+        "Με σημείο — KTM_POINT",
+        "Κάντε κλικ μέσα σε ένα γεωτεμάχιο και σχεδιάζεται αυτό που βρίσκεται κάτω από το σημείο. \
+         Το σημείο γράφεται και με συντεταγμένες: KTM_POINT 287100,4216460.",
+    ),
+    Item(
+        "Με παράθυρο — KTM_WINDOW",
+        "Ορίστε δύο απέναντι γωνίες και σχεδιάζονται όλα τα γεωτεμάχια που αγγίζουν το παράθυρο, \
+         μέχρι το όριο πλήθους των ρυθμίσεων.",
+    ),
+    Note(
+        "Ένα γεωτεμάχιο που υπάρχει ήδη στο σχέδιο δεν σχεδιάζεται δεύτερη φορά. \
+         Κάθε εντολή αναιρείται με ένα βήμα (UNDO).",
+    ),
+    Heading("Πώς γράφεται ο ΚΑΕΚ"),
+    Text(
+        "Όπως βολεύει: 060690203004 ή 06 069 02 03 004. Από τον κωδικό μιας οριζόντιας ιδιοκτησίας \
+         κρατούνται τα 12 πρώτα ψηφία, δηλαδή το γεωτεμάχιο. Η ειδική μορφή 06069ΕΚ00012 γίνεται \
+         δεκτή και με λατινικά EK.",
+    ),
+    Heading("Η λίστα γεωτεμαχίων"),
+    Item(
+        "Λίστα — KTM_PANEL",
+        "Ανοίγει πλαϊνό παράθυρο με μία γραμμή για κάθε γεωτεμάχιο του σχεδίου (ΚΑΕΚ και εμβαδόν) \
+         και, πάνω πάνω, το πλήθος και το συνολικό εμβαδόν. Ανοίξτε μια γραμμή για τα παρακάτω.",
+    ),
+    Item(
+        "Διοικητική υπαγωγή",
+        "Δήμος, δημοτική ενότητα και κοινότητα (ΕΛΣΤΑΤ 2021). Ζητείται από το διαδίκτυο τη στιγμή \
+         που ανοίγετε τη γραμμή.",
+    ),
+    Item("Εστίαση στο σχέδιο", "Φέρνει το γεωτεμάχιο στο κέντρο της οθόνης και το επιλέγει."),
+    Item("Επιλογή στο σχέδιο", "Επιλέγει τις πολυγραμμές και την ετικέτα του γεωτεμαχίου."),
+    Item("Άνοιγμα σε χάρτη", "Ανοίγει τον browser σε δορυφορικό χάρτη, στη θέση του γεωτεμαχίου."),
+    Note(
+        "Η λίστα διαβάζεται από το σχέδιο: ό,τι σβηστεί, αναιρεθεί ή επικολληθεί φαίνεται μόνο του. \
+         Με πολλά ανοιχτά σχέδια δείχνει εκείνο όπου έτρεξε τελευταία εντολή του My Ktima· \
+         η «Ανανέωση λίστας» τη διαβάζει ξανά.",
+    ),
+    Heading("Ρυθμίσεις"),
+    Item(
+        "Ρυθμίσεις — KTM_SET",
+        "Επίπεδο σχεδίασης, γραφή ή όχι του ΚΑΕΚ, ύψος κειμένου (0 = ανάλογα με το μέγεθος του \
+         γεωτεμαχίου), μέγιστο πλήθος ανά παράθυρο και διεύθυνση της υπηρεσίας. \
+         Από τη γραμμή εντολών: KTM_SET LAYER όνομα, KTM_SET TEXT 2.5 ή AUTO, KTM_SET LABEL ON ή OFF, \
+         KTM_SET MAX 500, KTM_SET URL DEFAULT.",
+    ),
+    Item(
+        "Πληροφορίες — KTM_INFO",
+        "Γράφει στη γραμμή εντολών τις εντολές και τις τρέχουσες ρυθμίσεις.",
+    ),
+    Item("Βοήθεια — KTM_HELP", "Ανοίγει αυτό το παράθυρο."),
+    Heading("Τι να έχετε υπόψη"),
+    Text(
+        "Το σχέδιο πρέπει να είναι σε ΕΓΣΑ87· σημείο εκτός του εθνικού κανάβου δεν αναζητείται. \
+         Χρειάζεται σύνδεση στο διαδίκτυο.",
+    ),
+    Text(
+        "Τα περιγράμματα και τα εμβαδά προέρχονται από τη δημόσια υπηρεσία θέασης του Κτηματολογίου. \
+         Είναι ενδεικτικά και δεν υποκαθιστούν τοπογραφική αποτύπωση ή επίσημο απόσπασμα.",
+    ),
+    Heading("Προέλευση"),
+    Text(
+        "Βασισμένο στο My Ktima του Χρήστου Γεωργακόπουλου, προσφορά στα μέλη του ΤΕΕ Ηλείας: \
+         cgeorgako.github.io/my_ktima",
+    ),
+];
+
+/// The help window.
+fn dialog() -> DialogDef {
+    let mut dialog = DialogDef::new("Βοήθεια My Ktima").width(620.0);
+    for part in HELP {
+        let styled = |text: &str, style| DialogControl::StyledText {
+            text: text.to_string(),
+            style,
+            align_h: None,
+        };
+        dialog = match part {
+            Heading(title) => dialog.with_control(styled(title, TextStyle::Heading)),
+            Text(text) => dialog.with_control(styled(text, TextStyle::Normal)),
+            Item(name, what) => dialog
+                .with_control(styled(name, TextStyle::Strong))
+                .with_control(styled(what, TextStyle::Normal)),
+            Note(text) => dialog.with_control(styled(text, TextStyle::Muted)),
+        };
+    }
+    // One button: there is nothing here to cancel.
+    dialog.submit_label("Κλείσιμο").cancel_label("")
+}
+
+/// Open the help window.
+pub fn show(host: &mut dyn HostApi) {
+    host.show_dialog(dialog());
+}
+
+/// Every word of the help, for looking things up in it.
+#[cfg(test)]
+pub fn text() -> String {
+    HELP.iter()
+        .map(|part| match part {
+            Heading(s) | Text(s) | Note(s) => s.to_string(),
+            Item(name, what) => format!("{name} {what}"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ocs_plugin_api::ribbon::{CadModule, RibbonItem};
+
+    #[test]
+    fn every_button_of_the_ribbon_is_explained() {
+        let help = text();
+        for group in crate::ribbon::KtimaModule.ribbon_groups() {
+            for item in &group.tools {
+                let (RibbonItem::Tool(tool) | RibbonItem::LabeledTool(tool) | RibbonItem::LargeTool(tool)) = item
+                else {
+                    panic!("a kind of ribbon item the help does not know how to check")
+                };
+                assert!(help.contains(tool.id), "the help says nothing about {}", tool.id);
+                assert!(help.contains(tool.label), "the help does not name the button «{}»", tool.label);
+            }
+        }
+    }
+
+    #[test]
+    fn every_action_of_the_list_is_explained() {
+        let help = text();
+        for row in ["Διοικητική υπαγωγή", "Εστίαση στο σχέδιο", "Επιλογή στο σχέδιο", "Άνοιγμα σε χάρτη", "Ανανέωση λίστας"] {
+            assert!(help.contains(row), "the help says nothing about «{row}»");
+        }
+    }
+
+    #[test]
+    fn the_window_has_one_button_and_says_whose_work_it_builds_on() {
+        let dialog = dialog();
+        assert_eq!(dialog.submit_label, "Κλείσιμο");
+        assert!(dialog.cancel_label.is_empty());
+        assert!(text().contains("Χρήστου Γεωργακόπουλου"));
+    }
+}
