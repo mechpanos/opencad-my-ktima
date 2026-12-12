@@ -1,5 +1,5 @@
 [package]
-name = "ocs-ktimagr"
+name = "ocs-myktima"
 description = "My Ktima — Greek cadastre parcels for Open CAD Studio."
 version.workspace = true
 edition.workspace = true

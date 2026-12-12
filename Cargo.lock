@@ -722,7 +722,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "ocs-ktimagr"
+name = "ocs-myktima"
 version = "0.1.0"
 dependencies = [
  "ktima-engine",

@@ -45,9 +45,9 @@
 ίδιο host όπου θα φορτωθεί.
 
     CARGO_BUILD_JOBS=2 cargo test --workspace
-    CARGO_BUILD_JOBS=2 cargo build -p ocs-ktimagr
+    CARGO_BUILD_JOBS=2 cargo build -p ocs-myktima
 
-Για εγκατάσταση, ένας φάκελος `opencad.ktimagr` στον φάκελο προσθέτων του
+Για εγκατάσταση, ένας φάκελος `opencad.myktima` στον φάκελο προσθέτων του
 χρήστη με το `plugin.toml` και τη βιβλιοθήκη (ή σύνδεσμο προς αυτήν)· το
 πρόγραμμα ζητά έγκριση την πρώτη φορά.
 

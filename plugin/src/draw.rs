@@ -8,7 +8,7 @@ use ktima_engine::geom::{self, Point2};
 use ktima_engine::service::Parcel;
 
 /// The XDATA application every entity of this add-on is tagged under.
-pub const XDATA_APP: &str = "KTIMAGR";
+pub const XDATA_APP: &str = "MYKTIMA";
 /// First XDATA value of a parcel outline. The values after it are the code,
 /// the stated area and perimeter, and the day the outline was fetched.
 const KIND_PARCEL: &str = "PARCEL";

@@ -15,7 +15,7 @@ pub fn get(url: &str) -> Result<String, String> {
     let agent = AGENT.get_or_init(|| {
         ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(45)))
-            .user_agent(concat!("ocs-ktimagr/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("ocs-myktima/", env!("CARGO_PKG_VERSION")))
             .build()
             .new_agent()
     });

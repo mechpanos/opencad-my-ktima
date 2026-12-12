@@ -1,5 +1,5 @@
 [plugin]
-id = "opencad.ktimagr"
+id = "opencad.myktima"
 name = "My Ktima"
 version = "0.1.0"
 description = "Γεωτεμάχια του Κτηματολογίου στο σχέδιο: αναζήτηση με ΚΑΕΚ, με σημείο ή με παράθυρο, σε ΕΓΣΑ87. Βασισμένο στο My Ktima του Χρήστου Γεωργακόπουλου, προσφορά στα μέλη του ΤΕΕ Ηλείας."
@@ -13,4 +13,4 @@ repository = ""
 api_version = 33
 ribbon_order = 45
 command_prefixes = ["KTM_"]
-xdata_apps = ["KTIMAGR"]
+xdata_apps = ["MYKTIMA"]

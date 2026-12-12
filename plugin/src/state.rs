@@ -53,7 +53,7 @@ fn path() -> Option<PathBuf> {
     } else {
         PathBuf::from(std::env::var_os("HOME")?).join(".config")
     };
-    Some(base.join("OpenCADStudio").join("ktimagr.conf"))
+    Some(base.join("OpenCADStudio").join("myktima.conf"))
 }
 
 /// Read the saved settings; anything missing or unreadable keeps its default.

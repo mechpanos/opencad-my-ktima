@@ -22,7 +22,7 @@ use ocs_plugin_api::ribbon::CadModule;
 
 /// Keep in sync with `plugin.toml`.
 static MANIFEST: PluginManifest = PluginManifest {
-    id: "opencad.ktimagr",
+    id: "opencad.myktima",
     name: "My Ktima",
     version: env!("CARGO_PKG_VERSION"),
     description: "Γεωτεμάχια του Κτηματολογίου στο σχέδιο: με ΚΑΕΚ, με σημείο ή με παράθυρο, σε ΕΓΣΑ87.",
@@ -32,9 +32,9 @@ static MANIFEST: PluginManifest = PluginManifest {
     command_prefixes: &["KTM_"],
 };
 
-struct KtimaGr;
+struct MyKtima;
 
-impl BuiltinPlugin for KtimaGr {
+impl BuiltinPlugin for MyKtima {
     fn manifest(&self) -> &'static PluginManifest {
         &MANIFEST
     }
@@ -52,4 +52,4 @@ impl BuiltinPlugin for KtimaGr {
     }
 }
 
-ocs_plugin_api::export_plugin!(KtimaGr);
+ocs_plugin_api::export_plugin!(MyKtima);
