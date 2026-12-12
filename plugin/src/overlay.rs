@@ -18,7 +18,7 @@ const MOST_APART: usize = 25;
 /// Check these parcels — all the parcels of the drawing when `codes` is
 /// `None` — against every layer of zones, draw the zones found and report.
 pub fn run(host: &Host, codes: Option<Vec<String>>, get: &dyn Fn(&str) -> Result<String, String>) {
-    let Some(entities) = host.tagged_entities(draw::XDATA_APP) else {
+    let Some(entities) = host.drawing(draw::XDATA_APP) else {
         host.error("My Ktima: δεν υπάρχει ενεργό σχέδιο.");
         return;
     };

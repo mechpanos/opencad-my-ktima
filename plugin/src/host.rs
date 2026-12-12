@@ -76,6 +76,23 @@ impl Host {
         }));
     }
 
+    /// Every entity carrying XDATA of `app`, at the start of a piece of work.
+    ///
+    /// A worker is started from a command, and the command may only just
+    /// have come back from a window or a pick. Until it has fully returned,
+    /// the host answers this plugin with a stand-in that has no drawing
+    /// behind it: the first reading can fail for that reason alone. It is
+    /// tried again for a second or so before the drawing is given up on.
+    pub fn drawing(&self, app: &str) -> Option<Vec<EntityType>> {
+        for wait in [0u64, 150, 250, 250, 250, 250] {
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+            if let Some(entities) = self.tagged_entities(app) {
+                return Some(entities);
+            }
+        }
+        None
+    }
+
     /// Every entity carrying XDATA of `app`, or `None` when the drawing could
     /// not be read.
     pub fn tagged_entities(&self, app: &str) -> Option<Vec<EntityType>> {

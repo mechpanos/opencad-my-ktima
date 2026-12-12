@@ -124,7 +124,7 @@ fn ask(host: &mut dyn HostApi, kaek: &str, backgrounds: &[Background]) -> Option
 
 /// Fetch a diagram and place it in the drawing.
 pub fn place(host: &Host, background: &Background, download: &dyn Fn(&str) -> Result<Vec<u8>, String>) {
-    let Some(entities) = host.tagged_entities(draw::XDATA_APP) else {
+    let Some(entities) = host.drawing(draw::XDATA_APP) else {
         host.error("My Ktima: δεν υπάρχει ενεργό σχέδιο.");
         return;
     };

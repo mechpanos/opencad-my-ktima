@@ -75,16 +75,8 @@ struct Found {
 
 fn run(host: &Host, job: Job, settings: &Settings, get: &dyn Fn(&str) -> Result<String, String>) {
     // Read the drawing first: it is quick, and without a drawing there is no
-    // point in asking the cadastre anything. A read that fails is tried again
-    // briefly — see `spawn` for why the first one can.
-    let mut tagged = host.tagged_entities(draw::XDATA_APP);
-    for _ in 0..4 {
-        if tagged.is_some() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        tagged = host.tagged_entities(draw::XDATA_APP);
-    }
+    // point in asking the cadastre anything.
+    let tagged = host.drawing(draw::XDATA_APP);
     let Some(tagged) = tagged else {
         host.error("My Ktima: δεν υπάρχει ενεργό σχέδιο.");
         return;

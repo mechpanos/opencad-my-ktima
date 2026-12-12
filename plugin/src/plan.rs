@@ -37,7 +37,7 @@ pub struct Found {
 /// Look up the planning rules at a parcel and show them. `code` of `None`
 /// is the drawing's only parcel.
 pub fn run(host: &Host, code: Option<String>, get: &dyn Fn(&str) -> Result<String, String>) {
-    let Some(entities) = host.tagged_entities(draw::XDATA_APP) else {
+    let Some(entities) = host.drawing(draw::XDATA_APP) else {
         host.error("My Ktima: δεν υπάρχει ενεργό σχέδιο.");
         return;
     };
