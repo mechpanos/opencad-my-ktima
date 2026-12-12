@@ -13,7 +13,7 @@
 //! | `KTM_INFO` | lists the commands and the current settings |
 //! | `KTM_HELP` | opens the help window |
 
-use ocs_plugin_api::dialog::{DialogControl, DialogDef, DialogResponse, DialogValue};
+use ocs_plugin_api::dialog::{DialogControl, DialogDef, DialogValue};
 use ocs_plugin_api::host::HostApi;
 
 use ktima_engine::{kaek, service};
@@ -70,43 +70,53 @@ pub fn dispatch(host: &mut dyn HostApi, cmd: &str) -> bool {
 }
 
 fn by_code(host: &mut dyn HostApi, tail: &str) {
-    let typed = if tail.is_empty() {
-        let dialog = DialogDef::new("Γεωτεμάχιο με ΚΑΕΚ")
-            .with_control(DialogControl::InfoText {
-                text: "Ένας ή περισσότεροι ΚΑΕΚ, χωρισμένοι με κόμμα.".to_string(),
-                align_h: None,
-            })
-            .with_control(DialogControl::Text {
-                id: "kaek".to_string(),
-                label: "ΚΑΕΚ".to_string(),
-                default: String::new(),
-            })
-            .submit_label("Σχεδίαση")
-            .cancel_label("Άκυρο");
-        match host.show_dialog(dialog) {
-            DialogResponse::Submitted(values) => match values.get("kaek") {
-                Some(DialogValue::Text(text)) => text.clone(),
-                _ => String::new(),
-            },
-            DialogResponse::Cancelled => return,
-        }
-    } else {
-        tail.to_string()
-    };
-
-    let (codes, refused) = parse_codes(&typed);
-    for text in &refused {
-        host.push_error(&format!(
-            "My Ktima: το «{text}» δεν είναι ΚΑΕΚ γεωτεμαχίου (12 ψηφία, ή 5 ψηφία + ΕΚ + 5 ψηφία)."
-        ));
-    }
-    if codes.is_empty() {
-        if refused.is_empty() {
-            host.push_error("My Ktima: δεν δόθηκε ΚΑΕΚ.");
+    if !tail.is_empty() {
+        let (codes, complaints) = codes_and_complaints(tail);
+        complaints.iter().for_each(|c| host.push_error(c));
+        if !codes.is_empty() {
+            start(host, Job::Codes(codes));
         }
         return;
     }
-    start(host, Job::Codes(codes));
+    let dialog = DialogDef::new("Γεωτεμάχιο με ΚΑΕΚ")
+        .with_control(DialogControl::InfoText {
+            text: "Ένας ή περισσότεροι ΚΑΕΚ, χωρισμένοι με κόμμα.".to_string(),
+            align_h: None,
+        })
+        .with_control(DialogControl::Text {
+            id: "kaek".to_string(),
+            label: "ΚΑΕΚ".to_string(),
+            default: String::new(),
+        })
+        .submit_label("Σχεδίαση")
+        .cancel_label("Άκυρο");
+    crate::ask::ask(host, dialog, |answer, host| {
+        let typed = match answer.get("kaek") {
+            Some(DialogValue::Text(text)) => text.as_str(),
+            _ => "",
+        };
+        let (codes, complaints) = codes_and_complaints(typed);
+        complaints.iter().for_each(|c| host.error(c));
+        if !codes.is_empty() {
+            work::run_on(host, Job::Codes(codes));
+        }
+    });
+}
+
+/// The codes in what was typed, and what to tell the user about the rest
+/// of it. Codes typed among things that are not codes are still looked up.
+fn codes_and_complaints(typed: &str) -> (Vec<String>, Vec<String>) {
+    let (codes, refused) = parse_codes(typed);
+    let mut complaints: Vec<String> = refused
+        .iter()
+        .map(|text| {
+            format!("My Ktima: το «{text}» δεν είναι ΚΑΕΚ γεωτεμαχίου (12 ψηφία, ή 5 ψηφία + ΕΚ + 5 ψηφία).")
+        })
+        .collect();
+    if codes.is_empty() && complaints.is_empty() {
+        complaints.push("My Ktima: δεν δόθηκε ΚΑΕΚ.".to_string());
+    }
+    (codes, complaints)
 }
 
 /// Split what was typed into parcel codes and the pieces that are not codes.
@@ -247,27 +257,42 @@ fn no_channel(host: &mut dyn HostApi) {
 fn set(host: &mut dyn HostApi, tail: &str) {
     let mut settings = state::settings().clone();
     if tail.is_empty() {
-        match settings_dialog(host, &settings) {
-            Some(edited) => settings = edited,
-            None => return,
-        }
-    } else {
-        let (key, value) = match tail.find(char::is_whitespace) {
-            Some(i) => (&tail[..i], tail[i..].trim()),
-            None => (tail, ""),
-        };
-        if let Err(problem) = apply(&mut settings, &key.to_uppercase(), value) {
-            host.push_error(&format!("My Ktima: {problem}"));
-            return;
-        }
+        crate::ask::ask(host, settings_dialog(&settings), move |answer, host| {
+            let (edited, complaint) = edited_settings(&settings, &answer);
+            if let Some(complaint) = complaint {
+                host.error(&complaint);
+            }
+            let (saved, said) = keep(edited);
+            if let Err(e) = saved {
+                host.error(&e);
+            }
+            host.info(&said);
+        });
+        return;
     }
+    let (key, value) = match tail.find(char::is_whitespace) {
+        Some(i) => (&tail[..i], tail[i..].trim()),
+        None => (tail, ""),
+    };
+    if let Err(problem) = apply(&mut settings, &key.to_uppercase(), value) {
+        host.push_error(&format!("My Ktima: {problem}"));
+        return;
+    }
+    let (saved, said) = keep(settings);
+    if let Err(e) = saved {
+        host.push_error(&e);
+    }
+    host.push_info(&said);
+}
+
+/// Make these the settings, now and for next time. Returns whether they
+/// were saved, and what they now are, both as sentences for the user.
+fn keep(settings: Settings) -> (Result<(), String>, String) {
     *state::settings() = settings.clone();
-    if let Err(e) = state::save(&settings) {
-        host.push_error(&format!(
-            "My Ktima: οι ρυθμίσεις ισχύουν για αυτή τη συνεδρία αλλά δεν αποθηκεύτηκαν ({e})."
-        ));
-    }
-    host.push_info(&describe(&settings));
+    let saved = state::save(&settings).map_err(|e| {
+        format!("My Ktima: οι ρυθμίσεις ισχύουν για αυτή τη συνεδρία αλλά δεν αποθηκεύτηκαν ({e}).")
+    });
+    (saved, describe(&settings))
 }
 
 /// Change one setting from the command line.
@@ -316,8 +341,8 @@ fn apply(settings: &mut Settings, key: &str, value: &str) -> Result<(), String> 
     Ok(())
 }
 
-fn settings_dialog(host: &mut dyn HostApi, current: &Settings) -> Option<Settings> {
-    let dialog = DialogDef::new("Ρυθμίσεις My Ktima")
+fn settings_dialog(current: &Settings) -> DialogDef {
+    DialogDef::new("Ρυθμίσεις My Ktima")
         .with_control(DialogControl::Text {
             id: "layer".to_string(),
             label: "Επίπεδο γεωτεμαχίων".to_string(),
@@ -350,12 +375,14 @@ fn settings_dialog(host: &mut dyn HostApi, current: &Settings) -> Option<Setting
             default: current.endpoint.clone(),
         })
         .submit_label("Αποθήκευση")
-        .cancel_label("Άκυρο");
-    let DialogResponse::Submitted(values) = host.show_dialog(dialog) else {
-        return None;
-    };
+        .cancel_label("Άκυρο")
+}
 
+/// The settings as the window was filled in, and a complaint about anything
+/// in it that could not be taken.
+fn edited_settings(current: &Settings, values: &crate::ask::Answer) -> (Settings, Option<String>) {
     let mut edited = current.clone();
+    let mut complaint = None;
     if let Some(DialogValue::Text(layer)) = values.get("layer") {
         if !layer.trim().is_empty() {
             edited.layer = layer.trim().to_string();
@@ -381,10 +408,13 @@ fn settings_dialog(host: &mut dyn HostApi, current: &Settings) -> Option<Setting
         } else if url.starts_with("https://") {
             edited.endpoint = url.to_string();
         } else {
-            host.push_error("My Ktima: η διεύθυνση της υπηρεσίας πρέπει να αρχίζει με https:// — έμεινε η προηγούμενη.");
+            complaint = Some(
+                "My Ktima: η διεύθυνση της υπηρεσίας πρέπει να αρχίζει με https:// — έμεινε η προηγούμενη."
+                    .to_string(),
+            );
         }
     }
-    Some(edited)
+    (edited, complaint)
 }
 
 fn describe(s: &Settings) -> String {
@@ -422,6 +452,39 @@ fn info(host: &mut dyn HostApi) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_settings_window_changes_what_it_was_filled_in_with_and_refuses_a_bad_address() {
+        let current = Settings::default();
+        let answer = crate::ask::Answer::from([
+            ("layer".to_string(), DialogValue::Text(" ΑΝΑΡΤΗΣΗ - ΟΡΙΣΤΙΚΗ ".to_string())),
+            ("label".to_string(), DialogValue::Bool(false)),
+            ("text".to_string(), DialogValue::Number(2.5)),
+            ("max".to_string(), DialogValue::Number(300.0)),
+            ("url".to_string(), DialogValue::Text("ftp://example.test".to_string())),
+        ]);
+        let (edited, complaint) = edited_settings(&current, &answer);
+        assert_eq!(edited.layer, "ΑΝΑΡΤΗΣΗ - ΟΡΙΣΤΙΚΗ");
+        assert!(!edited.label);
+        assert_eq!((edited.text_height, edited.max_parcels), (2.5, 300));
+        assert_eq!(edited.endpoint, current.endpoint);
+        assert!(complaint.unwrap().contains("https://"));
+        // The window offers every setting it reads back.
+        let dialog = settings_dialog(&current);
+        let ids: Vec<&str> = dialog.rows.iter().flat_map(|r| &r.controls).filter_map(|c| c.id()).collect();
+        assert_eq!(ids, ["layer", "label", "text", "max", "url"]);
+    }
+
+    #[test]
+    fn what_is_typed_for_codes_is_looked_up_and_the_rest_complained_about() {
+        let (codes, complaints) = codes_and_complaints("060690203004, 06069ΕΚ00012");
+        assert_eq!((codes.len(), complaints.len()), (2, 0));
+        assert_eq!(codes_and_complaints(""), (Vec::new(), vec!["My Ktima: δεν δόθηκε ΚΑΕΚ.".to_string()]));
+        // A code among things that are not codes is still looked up.
+        let (codes, complaints) = codes_and_complaints("060690203004, abc");
+        assert_eq!(codes, ["060690203004"]);
+        assert!(complaints.len() == 1 && complaints[0].contains("«abc»"));
+    }
 
     #[test]
     fn a_small_number_typed_last_is_a_choice_and_a_code_is_not() {

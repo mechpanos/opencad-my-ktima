@@ -64,6 +64,13 @@ pub fn spawn_plan(sender: Box<dyn PluginRequestSender>, code: Option<String>) {
     });
 }
 
+/// Run a job here and now, on a thread that is already the job's own.
+pub fn run_on(host: &Host, job: Job) {
+    let settings = crate::state::settings().clone();
+    run(host, job, &settings, &crate::http::get);
+    crate::panel::schedule();
+}
+
 /// What a lookup found, before anything is drawn.
 struct Found {
     parcels: Vec<Parcel>,

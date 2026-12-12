@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use ocs_plugin_api::dialog::{DialogControl, DialogDef, DialogResponse, DialogValue};
+use ocs_plugin_api::dialog::{DialogControl, DialogDef, DialogValue};
 use ocs_plugin_api::host::HostApi;
 
 use ktima_engine::planning::{self, Source};
@@ -62,37 +62,38 @@ pub fn command(host: &mut dyn HostApi, code: Option<String>, number: Option<usiz
         return;
     }
 
-    let index = match number {
-        Some(number) if number <= backgrounds.len() => number - 1,
-        Some(number) => {
-            host.push_error(&format!(
-                "My Ktima: το γεωτεμάχιο {} έχει {} διαγράμματα· δεν υπάρχει το {number}.",
-                parcel.kaek,
-                backgrounds.len()
-            ));
-            return;
+    match number {
+        Some(number) if number <= backgrounds.len() => {
+            let background = backgrounds[number - 1].clone();
+            match host.plugin_request_sender() {
+                Some(sender) => {
+                    std::thread::spawn(move || place(&Host::new(sender), &background, &crate::http::download));
+                }
+                None => host.push_error(
+                    "My Ktima: αυτή η έκδοση του προγράμματος δεν δίνει στο πρόσθετο δίαυλο για εργασία στο παρασκήνιο.",
+                ),
+            }
         }
-        None => match ask(host, &parcel.kaek, &backgrounds) {
-            Some(index) => index,
-            None => return,
-        },
-    };
-    let Some(background) = backgrounds.into_iter().nth(index) else {
-        return;
-    };
-    match host.plugin_request_sender() {
-        Some(sender) => {
-            std::thread::spawn(move || place(&Host::new(sender), &background, &crate::http::download));
-        }
-        None => host.push_error(
-            "My Ktima: αυτή η έκδοση του προγράμματος δεν δίνει στο πρόσθετο δίαυλο για εργασία στο παρασκήνιο.",
-        ),
+        Some(number) => host.push_error(&format!(
+            "My Ktima: το γεωτεμάχιο {} έχει {} διαγράμματα· δεν υπάρχει το {number}.",
+            parcel.kaek,
+            backgrounds.len()
+        )),
+        None => crate::ask::ask(host, question(&parcel.kaek, &backgrounds), move |answer, host| {
+            let index = match answer.get(PICK) {
+                Some(DialogValue::Choice { index, .. }) => *index,
+                _ => 0,
+            };
+            if let Some(background) = backgrounds.get(index) {
+                place(host, background, &crate::http::download);
+            }
+        }),
     }
 }
 
-/// Ask which diagram. `None` when the user backs out.
-fn ask(host: &mut dyn HostApi, kaek: &str, backgrounds: &[Background]) -> Option<usize> {
-    let dialog = DialogDef::new(format!("Υπόβαθρο διαγράμματος — {kaek}"))
+/// The window that asks which diagram.
+fn question(kaek: &str, backgrounds: &[Background]) -> DialogDef {
+    DialogDef::new(format!("Υπόβαθρο διαγράμματος — {kaek}"))
         .width(620.0)
         .with_control(DialogControl::InfoText {
             text: "Τα διαγράμματα των αποφάσεων που καλύπτουν το γεωτεμάχιο, από το πιο λεπτομερές. \
@@ -112,14 +113,7 @@ fn ask(host: &mut dyn HostApi, kaek: &str, backgrounds: &[Background]) -> Option
             default_index: 0,
         })
         .submit_label("Τοποθέτηση")
-        .cancel_label("Άκυρο");
-    let DialogResponse::Submitted(values) = host.show_dialog(dialog) else {
-        return None;
-    };
-    Some(match values.get(PICK) {
-        Some(DialogValue::Choice { index, .. }) => *index,
-        _ => 0,
-    })
+        .cancel_label("Άκυρο")
 }
 
 /// Fetch a diagram and place it in the drawing.
