@@ -2,7 +2,7 @@
 
 use ocs_plugin_api::host::acadrust::entities::{LwPolyline, LwVertex, Text};
 use ocs_plugin_api::host::acadrust::types::{Vector2, Vector3};
-use ocs_plugin_api::host::{EntityType, ExtendedDataRecord, XDataValue};
+use ocs_plugin_api::host::{EntityType, ExtendedDataRecord, Handle, XDataValue};
 
 use ktima_engine::geom::{self, Point2};
 use ktima_engine::service::Parcel;
@@ -100,6 +100,87 @@ pub fn parcel_code(entity: &EntityType) -> Option<String> {
     (strings.next()? == KIND_PARCEL)
         .then(|| strings.next().map(str::to_string))
         .flatten()
+}
+
+/// A parcel as it stands in the drawing: what its outlines say about it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Drawn {
+    pub kaek: String,
+    /// Square metres, as the cadastre stated them. Zero when it did not.
+    pub area: f64,
+    /// Metres, as the cadastre stated them. Zero when it did not.
+    pub perimeter: f64,
+    /// The day the outline was fetched, `YYYY-MM-DD`.
+    pub fetched: String,
+    /// Every entity of the parcel: its outlines, then its label.
+    pub handles: Vec<Handle>,
+    /// The outlines, as they are now in the drawing.
+    pub rings: Vec<Vec<Point2>>,
+}
+
+impl Drawn {
+    /// A number that stays the parcel's own for as long as its first outline
+    /// lives: what a list keys its row on.
+    pub fn key(&self) -> u64 {
+        self.handles.first().map(|h| h.value()).unwrap_or(0)
+    }
+}
+
+/// The parcels among these entities, in the order of their codes.
+pub fn drawn(entities: &[EntityType]) -> Vec<Drawn> {
+    let mut by_code: std::collections::BTreeMap<String, Drawn> = Default::default();
+    let mut labels: Vec<(String, Handle)> = Vec::new();
+    for entity in entities {
+        let Some(record) = entity.common().extended_data.get_record(XDATA_APP) else {
+            continue;
+        };
+        let mut strings = record.values.iter().filter_map(|v| match v {
+            XDataValue::String(s) => Some(s.as_str()),
+            _ => None,
+        });
+        let mut reals = record.values.iter().filter_map(|v| match v {
+            XDataValue::Real(r) => Some(*r),
+            _ => None,
+        });
+        let (Some(kind), Some(kaek)) = (strings.next(), strings.next()) else {
+            continue;
+        };
+        if kaek.is_empty() {
+            continue;
+        }
+        let handle = entity.common().handle;
+        match (kind, entity) {
+            (KIND_PARCEL, EntityType::LwPolyline(outline)) => {
+                let parcel = by_code.entry(kaek.to_string()).or_insert_with(|| Drawn {
+                    kaek: kaek.to_string(),
+                    area: reals.next().unwrap_or(0.0),
+                    perimeter: reals.next().unwrap_or(0.0),
+                    fetched: strings.next().unwrap_or("").to_string(),
+                    handles: Vec::new(),
+                    rings: Vec::new(),
+                });
+                parcel.handles.push(handle);
+                parcel
+                    .rings
+                    .push(outline.vertices.iter().map(|v| [v.location.x, v.location.y]).collect());
+            }
+            (KIND_LABEL, _) => labels.push((kaek.to_string(), handle)),
+            _ => {}
+        }
+    }
+    for (kaek, handle) in labels {
+        if let Some(parcel) = by_code.get_mut(&kaek) {
+            parcel.handles.push(handle);
+        }
+    }
+    let mut parcels: Vec<Drawn> = by_code.into_values().collect();
+    for parcel in &mut parcels {
+        // Outlines first and in handle order, so the key is the same on
+        // every reading.
+        let outlines = parcel.rings.len();
+        parcel.handles[..outlines].sort_by_key(|h| h.value());
+    }
+    parcels
 }
 
 /// An area the way a Greek drawing writes it: `618.721 τ.μ.`

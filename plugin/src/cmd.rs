@@ -5,6 +5,7 @@
 //! | `KTM_KAEK [codes]` | draws the parcels with these codes; asks when none is given |
 //! | `KTM_POINT [x,y]` | draws the parcel under a point |
 //! | `KTM_WINDOW [x,y x,y]` | draws every parcel touching a window |
+//! | `KTM_PANEL` | shows the list of the drawing's parcels |
 //! | `KTM_SET [key value]` | changes a setting; opens the settings dialog when bare |
 //! | `KTM_INFO` | lists the commands and the current settings |
 
@@ -28,7 +29,9 @@ pub fn dispatch(host: &mut dyn HostApi, cmd: &str) -> bool {
     if !name.starts_with("KTM_") {
         return false;
     }
+    crate::host::remember(host);
     match name.as_str() {
+        "KTM_PANEL" => crate::panel::show(host),
         "KTM_KAEK" => by_code(host, tail),
         // Coordinates typed after the name answer the prompts outright, so the
         // command needs no click — which is also how a script drives it.
@@ -328,7 +331,7 @@ fn describe(s: &Settings) -> String {
 fn info(host: &mut dyn HostApi) {
     host.push_info(
         "My Ktima — εντολές: KTM_KAEK [ΚΑΕΚ…] · KTM_POINT (σημείο μέσα στο γεωτεμάχιο) · \
-         KTM_WINDOW (δύο γωνίες) · KTM_SET [LAYER|TEXT|LABEL|MAX|URL τιμή].",
+         KTM_WINDOW (δύο γωνίες) · KTM_PANEL (λίστα γεωτεμαχίων) · KTM_SET [LAYER|TEXT|LABEL|MAX|URL τιμή].",
     );
     let settings = state::settings().clone();
     host.push_info(&describe(&settings));

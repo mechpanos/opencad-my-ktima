@@ -32,6 +32,7 @@ impl CadModule for KtimaModule {
                         RibbonItem::LargeTool(tool("KTM_KAEK", "Με ΚΑΕΚ", "#")),
                         RibbonItem::LargeTool(tool("KTM_POINT", "Με σημείο", "+")),
                         RibbonItem::LargeTool(tool("KTM_WINDOW", "Με παράθυρο", "▭")),
+                        RibbonItem::LargeTool(tool("KTM_PANEL", "Λίστα", "≡")),
                     ],
                 },
                 RibbonGroup {

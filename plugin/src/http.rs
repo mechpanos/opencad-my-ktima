@@ -21,17 +21,17 @@ pub fn get(url: &str) -> Result<String, String> {
     });
     let mut response = agent.get(url).call().map_err(|e| match e {
         ureq::Error::StatusCode(code) => {
-            format!("Ο διακομιστής του Κτηματολογίου απάντησε με σφάλμα HTTP {code}.")
+            format!("Ο διακομιστής της υπηρεσίας απάντησε με σφάλμα HTTP {code}.")
         }
         ureq::Error::Timeout(_) => {
-            "Ο διακομιστής του Κτηματολογίου δεν απάντησε εγκαίρως.".to_string()
+            "Ο διακομιστής της υπηρεσίας δεν απάντησε εγκαίρως.".to_string()
         }
-        other => format!("Δεν ήταν δυνατή η σύνδεση με το Κτηματολόγιο ({other})."),
+        other => format!("Δεν ήταν δυνατή η σύνδεση με την υπηρεσία ({other})."),
     })?;
     response
         .body_mut()
         .with_config()
         .limit(MAX_BODY)
         .read_to_string()
-        .map_err(|e| format!("Η απάντηση του Κτηματολογίου δεν διαβάστηκε ολόκληρη ({e})."))
+        .map_err(|e| format!("Η απάντηση της υπηρεσίας δεν διαβάστηκε ολόκληρη ({e})."))
 }

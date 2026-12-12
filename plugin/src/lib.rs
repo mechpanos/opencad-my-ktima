@@ -2,7 +2,8 @@
 //!
 //! Type a ΚΑΕΚ, click a point or drag a window, and the parcels of the
 //! Κτηματολόγιο are drawn into the drawing as closed polylines in ΕΓΣΑ87, each
-//! with its code written inside it and kept on it as XDATA.
+//! with its code written inside it and kept on it as XDATA. A side panel lists
+//! the parcels of the drawing.
 //!
 //! Two crates: `ktima-engine` knows codes, queries and geometry and never
 //! touches the network or the CAD; this one fetches, and draws.
@@ -11,12 +12,13 @@ mod cmd;
 mod draw;
 mod host;
 mod http;
+mod panel;
 mod pick;
 mod ribbon;
 mod state;
 mod work;
 
-use ocs_plugin_api::host::{BuiltinPlugin, HostApi};
+use ocs_plugin_api::host::{BuiltinPlugin, HostApi, HostNotification};
 use ocs_plugin_api::manifest::{ApiVersion, PluginManifest};
 use ocs_plugin_api::ribbon::CadModule;
 
@@ -47,8 +49,15 @@ impl BuiltinPlugin for MyKtima {
         cmd::dispatch(host, cmd)
     }
 
-    fn on_load(&mut self, _host: &mut dyn HostApi) {
+    fn on_load(&mut self, host: &mut dyn HostApi) {
         *state::settings() = state::load();
+        host::remember(host);
+        panel::register(host);
+        panel::schedule();
+    }
+
+    fn on_notification(&mut self, _command_id: Option<u64>, notification: HostNotification) {
+        panel::on_notification(notification);
     }
 }
 

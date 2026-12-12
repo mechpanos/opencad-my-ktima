@@ -1,6 +1,6 @@
 //! The reader against an answer the live service actually gave.
 
-use ktima_engine::{geom, service};
+use ktima_engine::{admin, geom, service};
 
 /// Parcel 060690203004, asked for by a point inside it on 2026-12-11.
 const BY_POINT: &str = include_str!("fixtures/by_point_060690203004.json");
@@ -33,4 +33,15 @@ fn a_saved_answer_reads_as_the_parcel_that_was_asked_for() {
         .max_by(|a, b| geom::signed_area(a).abs().total_cmp(&geom::signed_area(b).abs()))
         .unwrap();
     assert!(geom::contains(outer, label));
+}
+
+/// The administrative units at 302467.5, 4173900, asked on 2026-12-12.
+const ADMIN: &str = include_str!("fixtures/admin_302467_4173900.json");
+
+#[test]
+fn a_saved_identify_answer_names_all_three_levels() {
+    let found = admin::parse(ADMIN).expect("an identify answer");
+    assert_eq!(found.municipality, "ΔΗΜΟΣ ΑΡΧΑΙΑΣ ΟΛΥΜΠΙΑΣ");
+    assert_eq!(found.unit, "ΔΗΜΟΤΙΚΗ ΕΝΟΤΗΤΑ ΦΟΛΟΗΣ");
+    assert_eq!(found.community, "Δημοτική Κοινότητα Νεμούτας");
 }

@@ -42,6 +42,7 @@ pub fn spawn(sender: Box<dyn PluginRequestSender>, job: Job, from: From) {
             std::thread::sleep(std::time::Duration::from_millis(150));
         }
         run(&host, job, &settings, &crate::http::get);
+        crate::panel::schedule();
     });
 }
 
