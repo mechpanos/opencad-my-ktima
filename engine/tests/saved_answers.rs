@@ -45,3 +45,24 @@ fn a_saved_identify_answer_names_all_three_levels() {
     assert_eq!(found.unit, "ΔΗΜΟΤΙΚΗ ΕΝΟΤΗΤΑ ΦΟΛΟΗΣ");
     assert_eq!(found.community, "Δημοτική Κοινότητα Νεμούτας");
 }
+
+/// The forest map around 287455, 4215840, asked on 2026-12-12.
+const FOREST: &str = include_str!("fixtures/forest_287455_4215840.json");
+
+#[test]
+fn a_saved_forest_answer_reads_as_polygons_with_categories() {
+    use ktima_engine::zones::{self, Kind};
+    let (found, more) = zones::parse(Kind::Forest, FOREST).expect("a query answer");
+    assert!(!more);
+    assert!(!found.is_empty());
+    for zone in &found {
+        assert!(zones::forest_meaning(&zone.code).is_some(), "category {:?}", zone.code);
+        let (lo, hi) = geom::bounds(&zone.rings).unwrap();
+        assert!(service::plausible_egsa87(lo[0], lo[1]) && service::plausible_egsa87(hi[0], hi[1]));
+    }
+    // No two polygons of one answer pass for the same zone.
+    let mut identities: Vec<String> = found.iter().map(|z| z.identity()).collect();
+    identities.sort();
+    identities.dedup();
+    assert_eq!(identities.len(), found.len());
+}

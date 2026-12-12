@@ -13,6 +13,7 @@ mod draw;
 mod help;
 mod host;
 mod http;
+mod overlay;
 mod panel;
 mod pick;
 mod ribbon;

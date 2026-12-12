@@ -6,6 +6,7 @@ use ocs_plugin_api::host::{EntityType, ExtendedDataRecord, Handle, XDataValue};
 
 use ktima_engine::geom::{self, Point2};
 use ktima_engine::service::Parcel;
+use ktima_engine::zones::{Kind, Theme, Zone};
 
 /// The XDATA application every entity of this add-on is tagged under.
 pub const XDATA_APP: &str = "MYKTIMA";
@@ -14,6 +15,11 @@ pub const XDATA_APP: &str = "MYKTIMA";
 const KIND_PARCEL: &str = "PARCEL";
 /// First XDATA value of the code written inside a parcel.
 const KIND_LABEL: &str = "LABEL";
+/// First XDATA value of a zone outline. The values after it are the layer
+/// it came from, its code, what else is known of it, and its identity.
+const KIND_ZONE: &str = "ZONE";
+/// First XDATA value of the category written inside a forest polygon.
+const KIND_ZONE_LABEL: &str = "ZONE_LABEL";
 
 /// The entities that draw one parcel: a closed polyline per ring, and the
 /// code written inside the largest one when `label` is set.
@@ -174,6 +180,149 @@ pub fn drawn(entities: &[EntityType]) -> Vec<Drawn> {
     parcels
 }
 
+/// The drawing layer the zones of a theme go on, and the colour it is given
+/// when it is created.
+pub fn zone_layer(theme: Theme) -> (&'static str, u8) {
+    match theme {
+        Theme::Forest => ("ΔΑΣΙΚΟΣ ΧΑΡΤΗΣ", 3),
+        Theme::Natura => ("NATURA 2000", 5),
+        Theme::Archaeology => ("ΑΡΧΑΙΟΛΟΓΙΚΕΣ ΖΩΝΕΣ", 6),
+    }
+}
+
+/// The entities that draw one zone: a closed polyline per ring, and, for a
+/// polygon of the forest map, its category written inside it.
+pub fn zone_entities(zone: &Zone) -> Vec<EntityType> {
+    let (layer, _) = zone_layer(zone.kind.theme());
+    let identity = zone.identity();
+    let mut out: Vec<EntityType> = zone
+        .rings
+        .iter()
+        .map(|ring| {
+            let mut e = LwPolyline::new();
+            e.common.layer = layer.to_string();
+            e.is_closed = true;
+            e.vertices = ring
+                .iter()
+                .map(|p| LwVertex::new(Vector2::new(p[0], p[1])))
+                .collect();
+            let mut record = ExtendedDataRecord::new(XDATA_APP);
+            record.add_value(XDataValue::String(KIND_ZONE.to_string()));
+            record.add_value(XDataValue::String(zone.kind.id().to_string()));
+            record.add_value(XDataValue::String(zone.code.clone()));
+            record.add_value(XDataValue::String(zone.detail.clone()));
+            record.add_value(XDataValue::String(identity.clone()));
+            e.common.extended_data.upsert_record(record);
+            EntityType::LwPolyline(e)
+        })
+        .collect();
+
+    // A Natura site or an archaeological zone runs for kilometres; its name
+    // in its middle would be nowhere near the parcel. A forest polygon is
+    // parcel-sized, and its category is what one reads the map for.
+    if zone.kind == Kind::Forest && !zone.code.is_empty() {
+        if let (Some(at), Some((lo, hi))) = (geom::label_point(&zone.rings), geom::bounds(&zone.rings)) {
+            let height = ((hi[0] - lo[0]) / 6.0).min((hi[1] - lo[1]) / 3.0).clamp(0.3, 4.0);
+            let width = CHAR_WIDTH * height * zone.code.chars().count() as f64;
+            let mut e = Text::new();
+            e.common.layer = layer.to_string();
+            e.value = zone.code.clone();
+            e.height = height;
+            e.insertion_point = Vector3::new(at[0] - width / 2.0, at[1] - height / 2.0, 0.0);
+            let mut record = ExtendedDataRecord::new(XDATA_APP);
+            record.add_value(XDataValue::String(KIND_ZONE_LABEL.to_string()));
+            record.add_value(XDataValue::String(zone.kind.id().to_string()));
+            record.add_value(XDataValue::String(zone.code.clone()));
+            e.common.extended_data.upsert_record(record);
+            out.push(EntityType::Text(e));
+        }
+    }
+    out
+}
+
+/// A zone as it stands in the drawing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawnZone {
+    pub kind: Kind,
+    pub code: String,
+    pub detail: String,
+    /// What it was drawn as; see [`Zone::identity`].
+    pub identity: String,
+    /// Its outlines, as they are now in the drawing.
+    pub rings: Vec<Vec<Point2>>,
+}
+
+/// The zones among these entities.
+pub fn drawn_zones(entities: &[EntityType]) -> Vec<DrawnZone> {
+    let mut by_identity: std::collections::BTreeMap<String, DrawnZone> = Default::default();
+    for entity in entities {
+        let EntityType::LwPolyline(outline) = entity else {
+            continue;
+        };
+        let Some(record) = outline.common.extended_data.get_record(XDATA_APP) else {
+            continue;
+        };
+        let strings: Vec<&str> = record
+            .values
+            .iter()
+            .filter_map(|v| match v {
+                XDataValue::String(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        let [KIND_ZONE, kind, code, detail, identity] = strings[..] else {
+            continue;
+        };
+        let Some(kind) = Kind::from_id(kind) else {
+            continue;
+        };
+        by_identity
+            .entry(identity.to_string())
+            .or_insert_with(|| DrawnZone {
+                kind,
+                code: code.to_string(),
+                detail: detail.to_string(),
+                identity: identity.to_string(),
+                rings: Vec::new(),
+            })
+            .rings
+            .push(outline.vertices.iter().map(|v| [v.location.x, v.location.y]).collect());
+    }
+    by_identity.into_values().collect()
+}
+
+/// What lies over a parcel, theme by theme: the codes of the zones that
+/// share ground with it, each once, in order.
+pub fn findings(parcel_rings: &[Vec<Point2>], zones: &[DrawnZone]) -> [Vec<String>; 3] {
+    let mut out: [Vec<String>; 3] = Default::default();
+    for zone in zones {
+        if !geom::overlap(parcel_rings, &zone.rings) {
+            continue;
+        }
+        let slot = Theme::ALL.iter().position(|t| *t == zone.kind.theme()).unwrap_or(0);
+        out[slot].push(zone_words(zone.kind, &zone.code));
+    }
+    for list in &mut out {
+        list.sort();
+        list.dedup();
+    }
+    out
+}
+
+/// A zone in a few words, for a list: the forest category, the Natura site
+/// with its type, the name of the archaeological zone.
+pub fn zone_words(kind: Kind, code: &str) -> String {
+    let code = if code.is_empty() { "χωρίς ονομασία" } else { code };
+    match kind {
+        Kind::Forest => code.to_string(),
+        Kind::NaturaSci => format!("{code} (SCI)"),
+        Kind::NaturaSpa => format!("{code} (SPA)"),
+        Kind::ArchZone => code.to_string(),
+        Kind::ArchSite => format!("{code} (αρχαιολογικός χώρος)"),
+        Kind::HistoricPlace => format!("{code} (ιστορικός τόπος)"),
+    }
+}
+
 /// An area the way a Greek drawing writes it: `618.721 τ.μ.`
 pub fn area_text(m2: f64) -> String {
     let whole = m2.round().abs() as u64;
@@ -280,5 +429,68 @@ mod tests {
         assert_eq!(date_of_day(0), "1970-01-01");
         assert_eq!(date_of_day(19_782), "2024-02-29");
         assert_eq!(date_of_day(20_798), "2026-12-11");
+    }
+
+    fn forest(code: &str, x: f64) -> Zone {
+        Zone {
+            kind: Kind::Forest,
+            code: code.into(),
+            detail: String::new(),
+            rings: vec![vec![[x, 0.0], [x + 60.0, 0.0], [x + 60.0, 60.0], [x, 60.0]]],
+        }
+    }
+
+    #[test]
+    fn a_forest_polygon_is_drawn_with_its_category_and_reads_back_as_itself() {
+        let zone = forest("ΔΑ", 50.0);
+        let entities = zone_entities(&zone);
+        assert_eq!(entities.len(), 2);
+        assert_eq!(entities[0].common().layer, "ΔΑΣΙΚΟΣ ΧΑΡΤΗΣ");
+        let EntityType::Text(t) = &entities[1] else {
+            panic!("expected the category as text")
+        };
+        assert_eq!(t.value, "ΔΑ");
+
+        let back = drawn_zones(&entities);
+        assert_eq!(back.len(), 1);
+        assert_eq!((back[0].kind, back[0].code.as_str()), (Kind::Forest, "ΔΑ"));
+        assert_eq!(back[0].identity, zone.identity());
+        assert_eq!(back[0].rings, zone.rings);
+        // And none of it passes for a parcel.
+        assert!(drawn(&entities).is_empty());
+        assert!(entities.iter().all(|e| parcel_code(e).is_none()));
+    }
+
+    #[test]
+    fn a_site_that_runs_for_kilometres_gets_no_label() {
+        let zone = Zone {
+            kind: Kind::NaturaSpa,
+            code: "GR2320012".into(),
+            detail: "SPA".into(),
+            rings: vec![
+                vec![[0.0, 0.0], [9000.0, 0.0], [9000.0, 9000.0], [0.0, 9000.0]],
+                vec![[100.0, 100.0], [200.0, 100.0], [200.0, 200.0], [100.0, 200.0]],
+            ],
+        };
+        let entities = zone_entities(&zone);
+        assert_eq!(entities.len(), 2);
+        assert!(entities.iter().all(|e| matches!(e, EntityType::LwPolyline(_))));
+        assert_eq!(entities[0].common().layer, "NATURA 2000");
+        // Both rings read back as the one zone they are.
+        let back = drawn_zones(&entities);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].rings.len(), 2);
+    }
+
+    #[test]
+    fn a_parcel_is_told_which_zones_share_ground_with_it() {
+        let mut entities = zone_entities(&forest("ΔΑ", 50.0));
+        entities.extend(zone_entities(&forest("ΑΑ", -20.0)));
+        entities.extend(zone_entities(&forest("ΔΔ", 500.0)));
+        let zones = drawn_zones(&entities);
+        // The parcel of these tests is the square 0..100 with a hole.
+        let [forest, natura, archaeology] = findings(&parcel().rings, &zones);
+        assert_eq!(forest, ["ΑΑ", "ΔΑ"]);
+        assert!(natura.is_empty() && archaeology.is_empty());
     }
 }

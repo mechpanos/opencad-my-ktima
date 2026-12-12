@@ -20,9 +20,10 @@ use ocs_plugin_api::dialog::{DialogControl, DialogValue, PanelDef};
 use ocs_plugin_api::host::{HostApi, HostNotification};
 
 use ktima_engine::admin::{self, Admin};
+use ktima_engine::zones::Theme;
 use ktima_engine::{geom, wgs84};
 
-use crate::draw::{self, Drawn};
+use crate::draw::{self, Drawn, DrawnZone};
 use crate::host::{self, Host};
 
 pub const PANEL_ID: &str = "myktima_parcels";
@@ -33,14 +34,19 @@ const SUMMARY: &str = "ktm_summary";
 const PICK: &str = "ktm_parcel";
 const TABLE: &str = "ktm_parcels";
 /// The particulars of the picked parcel: control and what it is called.
-const FACTS: [(&str, &str); 6] = [
+const FACTS: [(&str, &str); 9] = [
     ("ktm_area", "Εμβαδόν"),
     ("ktm_perimeter", "Περίμετρος"),
     ("ktm_fetched", "Λήψη"),
     ("ktm_municipality", "Δήμος"),
     ("ktm_unit", "Δημ. ενότητα"),
     ("ktm_community", "Κοινότητα"),
+    ("ktm_forest", "Δασικός χάρτης"),
+    ("ktm_natura", "Natura 2000"),
+    ("ktm_archaeology", "Αρχαιολογικά"),
 ];
+/// Where the municipality fields sit among the particulars.
+const ADMIN_FACTS: std::ops::Range<usize> = 3..6;
 /// Buttons that start a command: control, what it says, the command.
 ///
 /// The host runs the command itself. A plugin cannot ask the host to run one
@@ -56,12 +62,17 @@ const COMMANDS: [(&str, &str, &str); 4] = [
 const FOCUS: &str = "ktm_focus";
 const SELECT: &str = "ktm_select";
 const MAP: &str = "ktm_map";
+const ZONES: &str = "ktm_zones";
 const REFRESH: &str = "ktm_refresh";
 
 /// What the pick-list and the table say when the drawing has no parcels.
 const NONE: &str = "—";
 /// What a municipality field says while it is being asked for.
 const ASKING: &str = "…";
+/// What a zone field says of a parcel that has not been checked.
+const UNCHECKED: &str = "δεν ελέγχθηκε";
+/// What a zone field says of a parcel that was checked and is clear.
+const CLEAR: &str = "καμία ζώνη";
 
 #[derive(Default)]
 struct State {
@@ -70,6 +81,12 @@ struct State {
     picked: Option<String>,
     /// Municipalities already asked for, by parcel code.
     admin: HashMap<String, Admin>,
+    /// The zones drawn in the drawing.
+    zones: Vec<DrawnZone>,
+    /// Parcels checked against the zone layers in this session, and the
+    /// themes that answered. A parcel with no zone over it is clear of a
+    /// theme only if it is here with it.
+    checked: HashMap<String, Vec<Theme>>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -122,11 +139,14 @@ fn layout() -> PanelDef {
                 label: label.to_string(),
                 default: String::new(),
             }))
-            .chain(std::iter::once(DialogControl::row(vec![
-                button(FOCUS, "Εστίαση", None),
-                button(SELECT, "Επιλογή", None),
-                button(MAP, "Χάρτης", None),
-            ])))
+            .chain([
+                DialogControl::row(vec![
+                    button(FOCUS, "Εστίαση", None),
+                    button(SELECT, "Επιλογή", None),
+                    button(MAP, "Χάρτης", None),
+                ]),
+                DialogControl::row(vec![button(ZONES, "Έλεγχος ζωνών", None)]),
+            ])
             .collect(),
             collapsed: false,
         })
@@ -207,7 +227,9 @@ fn refresh(host: &Host) {
     // No drawing reads as no parcels.
     let entities = host.tagged_entities(draw::XDATA_APP).unwrap_or_default();
     let parcels = draw::drawn(&entities);
+    let zones = draw::drawn_zones(&entities);
     let values = with_state(|state| {
+        state.zones = zones;
         // Stay on the parcel the user was on, if it is still there.
         let still = state
             .picked
@@ -261,7 +283,7 @@ fn fact_values(state: &State) -> HashMap<String, DialogValue> {
         .picked
         .as_ref()
         .and_then(|code| state.parcels.iter().find(|p| &p.kaek == code));
-    let texts: [String; 6] = match parcel {
+    let texts: [String; 9] = match parcel {
         None => Default::default(),
         Some(p) => {
             let admin = match state.admin.get(&p.kaek) {
@@ -270,6 +292,16 @@ fn fact_values(state: &State) -> HashMap<String, DialogValue> {
                 None => [ASKING.to_string(), ASKING.to_string(), ASKING.to_string()],
             };
             let [municipality, unit, community] = admin;
+            let answered = state.checked.get(&p.kaek);
+            let mut found = draw::findings(&p.rings, &state.zones).into_iter().zip(Theme::ALL).map(
+                |(codes, theme)| match (codes.is_empty(), answered.is_some_and(|a| a.contains(&theme))) {
+                    (false, _) => codes.join("; "),
+                    (true, true) => CLEAR.to_string(),
+                    (true, false) => UNCHECKED.to_string(),
+                },
+            );
+            let mut next = || found.next().unwrap_or_default();
+            let (forest, natura, archaeology) = (next(), next(), next());
             [
                 draw::area_text(area(p)),
                 if p.perimeter > 0.0 { format!("{:.2} μ.", p.perimeter) } else { NONE.to_string() },
@@ -277,6 +309,9 @@ fn fact_values(state: &State) -> HashMap<String, DialogValue> {
                 municipality,
                 unit,
                 community,
+                forest,
+                natura,
+                archaeology,
             ]
         }
     };
@@ -318,6 +353,7 @@ fn act(host: &Host, control: &str, action: &str, value: Option<DialogValue>) {
         return;
     };
     match control {
+        ZONES => crate::overlay::run(host, Some(vec![parcel.kaek]), &crate::http::get),
         SELECT => {
             host.select(parcel.handles);
         }
@@ -381,7 +417,7 @@ fn ask_admin(host: &Host) {
         (state.picked.as_deref() == Some(parcel.kaek.as_str())).then(|| {
             let mut values = fact_values(state);
             if !state.admin.contains_key(&parcel.kaek) {
-                for (id, _) in &FACTS[3..] {
+                for (id, _) in &FACTS[ADMIN_FACTS] {
                     values.insert(id.to_string(), DialogValue::Text(NONE.to_string()));
                 }
             }
@@ -391,6 +427,18 @@ fn ask_admin(host: &Host) {
     if let Some(values) = values {
         host.update_panel(PANEL_ID, values);
     }
+}
+
+/// Note that these parcels were checked against the zone layers, of which
+/// the themes in `failed` did not answer.
+pub fn checked(codes: impl Iterator<Item = String>, failed: &[Theme]) {
+    let answered: Vec<Theme> = Theme::ALL.into_iter().filter(|t| !failed.contains(t)).collect();
+    with_state(|state| {
+        for code in codes {
+            state.checked.insert(code, answered.clone());
+        }
+    });
+    schedule();
 }
 
 /// The area the cadastre stated, or the one the outlines enclose when it
@@ -488,7 +536,7 @@ mod tests {
         // The host keeps the user's place in a panel only while the panel
         // it is told about does not change.
         assert_eq!(layout(), layout());
-        assert_eq!(button_labels().len(), 8);
+        assert_eq!(button_labels().len(), 9);
     }
 
     #[test]
@@ -531,7 +579,7 @@ mod tests {
         let mut state = State {
             parcels: vec![parcel("060690203004", 100, 618.7)],
             picked: Some("060690203004".into()),
-            admin: HashMap::new(),
+            ..State::default()
         };
         let facts = fact_values(&state);
         assert_eq!(text(&facts, "ktm_area"), "619 τ.μ.");
@@ -551,6 +599,34 @@ mod tests {
         assert_eq!(text(&facts, "ktm_municipality"), "ΔΗΜΟΣ ΑΡΧΑΙΑΣ ΟΛΥΜΠΙΑΣ");
         assert_eq!(text(&facts, "ktm_unit"), NONE);
         assert_eq!(text(&facts, "ktm_community"), "Δημοτική Κοινότητα Νεμούτας");
+    }
+
+    #[test]
+    fn a_parcel_is_clear_of_zones_only_once_it_has_been_checked() {
+        let mut state = State {
+            parcels: vec![parcel("060690203004", 100, 618.7)],
+            picked: Some("060690203004".into()),
+            ..State::default()
+        };
+        assert_eq!(text(&fact_values(&state), "ktm_forest"), UNCHECKED);
+
+        // The forest layer and Natura answered; the archaeological one did not.
+        state.checked.insert("060690203004".into(), vec![Theme::Forest, Theme::Natura]);
+        let facts = fact_values(&state);
+        assert_eq!(text(&facts, "ktm_forest"), CLEAR);
+        assert_eq!(text(&facts, "ktm_natura"), CLEAR);
+        assert_eq!(text(&facts, "ktm_archaeology"), UNCHECKED);
+
+        // A zone drawn over the parcel speaks for itself, checked or not.
+        state.checked.clear();
+        state.zones = vec![DrawnZone {
+            kind: ktima_engine::zones::Kind::Forest,
+            code: "ΔΑ".into(),
+            detail: String::new(),
+            identity: "x".into(),
+            rings: vec![vec![[5.0, 5.0], [50.0, 5.0], [50.0, 50.0], [5.0, 50.0]]],
+        }];
+        assert_eq!(text(&fact_values(&state), "ktm_forest"), "ΔΑ");
     }
 
     #[test]

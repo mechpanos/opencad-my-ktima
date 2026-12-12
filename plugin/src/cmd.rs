@@ -5,6 +5,7 @@
 //! | `KTM_KAEK [codes]` | draws the parcels with these codes; asks when none is given |
 //! | `KTM_POINT [x,y]` | draws the parcel under a point |
 //! | `KTM_WINDOW [x,y x,y]` | draws every parcel touching a window |
+//! | `KTM_ZONES [codes]` | checks parcels against the forest map, Natura and archaeological zones, and draws the zones found |
 //! | `KTM_PANEL` | shows the list of the drawing's parcels |
 //! | `KTM_SET [key value]` | changes a setting; opens the settings dialog when bare |
 //! | `KTM_INFO` | lists the commands and the current settings |
@@ -33,6 +34,7 @@ pub fn dispatch(host: &mut dyn HostApi, cmd: &str) -> bool {
     crate::host::remember(host);
     match name.as_str() {
         "KTM_PANEL" => crate::panel::show(host),
+        "KTM_ZONES" => zones(host, tail),
         "KTM_KAEK" => by_code(host, tail),
         // Coordinates typed after the name answer the prompts outright, so the
         // command needs no click — which is also how a script drives it.
@@ -160,6 +162,27 @@ fn pick(host: &mut dyn HostApi, kind: Kind) {
 fn start(host: &mut dyn HostApi, job: Job) {
     match host.plugin_request_sender() {
         Some(sender) => work::spawn(sender, job, work::From::Dispatch),
+        None => no_channel(host),
+    }
+}
+
+fn zones(host: &mut dyn HostApi, tail: &str) {
+    let codes = if tail.is_empty() {
+        None
+    } else {
+        let (codes, refused) = parse_codes(tail);
+        for text in &refused {
+            host.push_error(&format!(
+                "My Ktima: το «{text}» δεν είναι ΚΑΕΚ γεωτεμαχίου (12 ψηφία, ή 5 ψηφία + ΕΚ + 5 ψηφία)."
+            ));
+        }
+        if codes.is_empty() {
+            return;
+        }
+        Some(codes)
+    };
+    match host.plugin_request_sender() {
+        Some(sender) => work::spawn_zones(sender, codes),
         None => no_channel(host),
     }
 }
@@ -333,7 +356,7 @@ fn describe(s: &Settings) -> String {
 fn info(host: &mut dyn HostApi) {
     host.push_info(
         "My Ktima — εντολές: KTM_KAEK [ΚΑΕΚ…] · KTM_POINT (σημείο μέσα στο γεωτεμάχιο) · \
-         KTM_WINDOW (δύο γωνίες) · KTM_PANEL (λίστα γεωτεμαχίων) · KTM_SET [LAYER|TEXT|LABEL|MAX|URL τιμή] · KTM_HELP (βοήθεια).",
+         KTM_WINDOW (δύο γωνίες) · KTM_ZONES [ΚΑΕΚ…] (δασικά, Natura, αρχαιολογικά) · KTM_PANEL (λίστα γεωτεμαχίων) · KTM_SET [LAYER|TEXT|LABEL|MAX|URL τιμή] · KTM_HELP (βοήθεια).",
     );
     let settings = state::settings().clone();
     host.push_info(&describe(&settings));

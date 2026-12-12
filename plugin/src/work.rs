@@ -46,6 +46,15 @@ pub fn spawn(sender: Box<dyn PluginRequestSender>, job: Job, from: From) {
     });
 }
 
+/// Check parcels against the zone layers on a thread of its own. `codes`
+/// of `None` is every parcel of the drawing.
+pub fn spawn_zones(sender: Box<dyn PluginRequestSender>, codes: Option<Vec<String>>) {
+    std::thread::spawn(move || {
+        let host = Host::new(sender);
+        crate::overlay::run(&host, codes, &crate::http::get);
+    });
+}
+
 /// What a lookup found, before anything is drawn.
 struct Found {
     parcels: Vec<Parcel>,

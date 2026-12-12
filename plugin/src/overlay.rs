@@ -1,0 +1,224 @@
+//! What lies over the parcels: fetch the zones, draw them, say which parcel
+//! falls in which.
+
+use std::collections::HashSet;
+
+use ktima_engine::geom::{self, Point2};
+use ktima_engine::zones::{self, Kind, Theme, Zone};
+
+use crate::draw::{self, Drawn};
+use crate::host::Host;
+
+/// A box wider than this is not asked for in one go: the forest layer would
+/// cut its answer short long before covering it.
+const WIDEST_BOX: f64 = 5_000.0;
+/// The most parcels checked one by one when they do not fit a single box.
+const MOST_APART: usize = 25;
+
+/// Check these parcels — all the parcels of the drawing when `codes` is
+/// `None` — against every layer of zones, draw the zones found and report.
+pub fn run(host: &Host, codes: Option<Vec<String>>, get: &dyn Fn(&str) -> Result<String, String>) {
+    let Some(entities) = host.tagged_entities(draw::XDATA_APP) else {
+        host.error("My Ktima: δεν υπάρχει ενεργό σχέδιο.");
+        return;
+    };
+    let parcels = draw::drawn(&entities);
+    let targets: Vec<&Drawn> = match &codes {
+        None => parcels.iter().collect(),
+        Some(codes) => {
+            for code in codes {
+                if !parcels.iter().any(|p| &p.kaek == code) {
+                    host.error(&format!(
+                        "My Ktima: το γεωτεμάχιο {code} δεν είναι στο σχέδιο. Φέρτε το πρώτα με KTM_KAEK."
+                    ));
+                }
+            }
+            parcels.iter().filter(|p| codes.contains(&p.kaek)).collect()
+        }
+    };
+    if targets.is_empty() {
+        if codes.is_none() {
+            host.error(
+                "My Ktima: το σχέδιο δεν έχει γεωτεμάχια. Φέρτε πρώτα ένα με ΚΑΕΚ, σημείο ή παράθυρο.",
+            );
+        }
+        return;
+    }
+    let Some(boxes) = boxes(&targets) else {
+        host.error(&format!(
+            "My Ktima: τα γεωτεμάχια είναι {} και απλώνονται σε μεγάλη έκταση. \
+             Ελέγξτε τα λίγα λίγα: KTM_ZONES ΚΑΕΚ ΚΑΕΚ…",
+            targets.len()
+        ));
+        return;
+    };
+
+    host.info("My Ktima: έλεγχος δασικού χάρτη, Natura 2000 και αρχαιολογικών ζωνών…");
+    let mut found: Vec<Zone> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut failed: Vec<Theme> = Vec::new();
+    for kind in Kind::ALL {
+        for (lo, hi) in &boxes {
+            let answer = get(&zones::url(kind, *lo, *hi))
+                .and_then(|body| zones::parse(kind, &body).map_err(|e| e.to_string()));
+            match answer {
+                Ok((zones, more)) => {
+                    if more {
+                        host.info(&format!(
+                            "My Ktima: η υπηρεσία «{}» έκοψε την απάντησή της· μπορεί να λείπουν ζώνες.",
+                            kind.name()
+                        ));
+                    }
+                    for zone in zones {
+                        // The service answers for the box; what counts is
+                        // the parcels themselves.
+                        if targets.iter().any(|p| geom::overlap(&p.rings, &zone.rings))
+                            && seen.insert(zone.identity())
+                        {
+                            found.push(zone);
+                        }
+                    }
+                }
+                Err(e) => {
+                    if !failed.contains(&kind.theme()) {
+                        failed.push(kind.theme());
+                    }
+                    host.error(&format!("My Ktima: {} — {e}", kind.name()));
+                    break;
+                }
+            }
+        }
+    }
+
+    // Draw what is not in the drawing yet.
+    let already: HashSet<String> = draw::drawn_zones(&entities).into_iter().map(|z| z.identity).collect();
+    let new: Vec<&Zone> = found.iter().filter(|z| !already.contains(&z.identity())).collect();
+    if !new.is_empty() {
+        for theme in Theme::ALL {
+            if new.iter().any(|z| z.kind.theme() == theme) {
+                let (layer, colour) = draw::zone_layer(theme);
+                host.ensure_layer_coloured(layer, colour);
+            }
+        }
+        let entities: Vec<_> = new.iter().flat_map(|z| draw::zone_entities(z)).collect();
+        host.add("Ζώνες γεωτεμαχίων", entities);
+    }
+
+    for parcel in &targets {
+        host.info(&report(parcel, &found, &failed));
+    }
+    host.info(&match (new.len(), found.len() - new.len()) {
+        (0, 0) => "My Ktima: καμία ζώνη δεν σχεδιάστηκε.".to_string(),
+        (0, old) => format!("My Ktima: καμία νέα ζώνη· {old} υπήρχαν ήδη στο σχέδιο."),
+        (new, 0) => format!("My Ktima: σχεδιάστηκαν {new} πολύγωνα ζωνών, το καθένα στο επίπεδο του είδους του."),
+        (new, old) => format!("My Ktima: σχεδιάστηκαν {new} πολύγωνα ζωνών· {old} υπήρχαν ήδη στο σχέδιο."),
+    });
+    crate::panel::checked(targets.iter().map(|p| p.kaek.clone()), &failed);
+}
+
+/// The boxes to ask the services for: one around all the parcels when they
+/// lie together, one around each when they do not. `None` when they are too
+/// many to take one by one.
+fn boxes(targets: &[&Drawn]) -> Option<Vec<(Point2, Point2)>> {
+    let each: Vec<(Point2, Point2)> = targets.iter().filter_map(|p| geom::bounds(&p.rings)).collect();
+    let lo = each.iter().fold([f64::MAX; 2], |m, (lo, _)| [m[0].min(lo[0]), m[1].min(lo[1])]);
+    let hi = each.iter().fold([f64::MIN; 2], |m, (_, hi)| [m[0].max(hi[0]), m[1].max(hi[1])]);
+    if hi[0] - lo[0] <= WIDEST_BOX && hi[1] - lo[1] <= WIDEST_BOX {
+        return Some(vec![(lo, hi)]);
+    }
+    (each.len() <= MOST_APART).then_some(each)
+}
+
+/// One line about one parcel.
+fn report(parcel: &Drawn, found: &[Zone], failed: &[Theme]) -> String {
+    let mut parts = Vec::new();
+    for (theme, title) in [
+        (Theme::Forest, "δασικός χάρτης"),
+        (Theme::Natura, "Natura 2000"),
+        (Theme::Archaeology, "αρχαιολογικά"),
+    ] {
+        let mut words: Vec<String> = found
+            .iter()
+            .filter(|z| z.kind.theme() == theme && geom::overlap(&parcel.rings, &z.rings))
+            .map(|z| match zones::forest_meaning(&z.code).filter(|_| z.kind == Kind::Forest) {
+                Some(meaning) => format!("{} ({meaning})", z.code),
+                None => draw::zone_words(z.kind, &z.code),
+            })
+            .collect();
+        words.sort();
+        words.dedup();
+        parts.push(format!(
+            "{title}: {}",
+            match (words.is_empty(), failed.contains(&theme)) {
+                (true, true) => "δεν ελέγχθηκε".to_string(),
+                (true, false) => "καμία ζώνη".to_string(),
+                // Names of archaeological zones have commas of their own.
+                (false, _) => words.join("; "),
+            }
+        ));
+    }
+    format!("My Ktima: {} — {}.", parcel.kaek, parts.join(" · "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ocs_plugin_api::host::Handle;
+
+    fn parcel(kaek: &str, x: f64, y: f64) -> Drawn {
+        Drawn {
+            kaek: kaek.to_string(),
+            area: 100.0,
+            perimeter: 40.0,
+            fetched: String::new(),
+            handles: vec![Handle::new(1)],
+            rings: vec![vec![[x, y], [x + 10.0, y], [x + 10.0, y + 10.0], [x, y + 10.0]]],
+        }
+    }
+
+    fn zone(kind: Kind, code: &str, x: f64) -> Zone {
+        Zone {
+            kind,
+            code: code.into(),
+            detail: String::new(),
+            rings: vec![vec![[x, 0.0], [x + 8.0, 0.0], [x + 8.0, 8.0], [x, 8.0]]],
+        }
+    }
+
+    #[test]
+    fn parcels_that_lie_together_are_asked_for_in_one_box() {
+        let (a, b) = (parcel("1", 0.0, 0.0), parcel("2", 300.0, 50.0));
+        assert_eq!(boxes(&[&a, &b]), Some(vec![([0.0, 0.0], [310.0, 60.0])]));
+    }
+
+    #[test]
+    fn parcels_far_apart_are_asked_for_one_by_one_up_to_a_point() {
+        let (a, b) = (parcel("1", 0.0, 0.0), parcel("2", 20_000.0, 0.0));
+        assert_eq!(boxes(&[&a, &b]).map(|b| b.len()), Some(2));
+        let many: Vec<Drawn> = (0..30).map(|i| parcel("x", i as f64 * 1000.0, 0.0)).collect();
+        assert_eq!(boxes(&many.iter().collect::<Vec<_>>()), None);
+    }
+
+    #[test]
+    fn the_report_names_what_lies_over_the_parcel_and_what_does_not() {
+        let p = parcel("060690203004", 0.0, 0.0);
+        let found = [
+            zone(Kind::Forest, "ΔΑ", 5.0),
+            zone(Kind::Forest, "ΔΔ", 100.0),
+            zone(Kind::NaturaSpa, "GR2320012", 2.0),
+        ];
+        assert_eq!(
+            report(&p, &found, &[]),
+            "My Ktima: 060690203004 — δασικός χάρτης: ΔΑ (παλαιά δασική, σήμερα άλλης μορφής) · \
+             Natura 2000: GR2320012 (SPA) · αρχαιολογικά: καμία ζώνη."
+        );
+    }
+
+    #[test]
+    fn a_layer_that_could_not_be_asked_is_not_reported_as_clear() {
+        let p = parcel("060690203004", 0.0, 0.0);
+        let line = report(&p, &[], &[Theme::Archaeology]);
+        assert!(line.contains("δασικός χάρτης: καμία ζώνη"));
+        assert!(line.contains("αρχαιολογικά: δεν ελέγχθηκε"));
+    }
+}

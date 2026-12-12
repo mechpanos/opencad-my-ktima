@@ -74,6 +74,55 @@ pub fn bounds(rings: &[Vec<Point2>]) -> Option<(Point2, Point2)> {
     }))
 }
 
+/// Is `p` inside the shape these rings draw? Rings inside rings are holes,
+/// and a shape may be in several pieces (even-odd rule over all the rings).
+pub fn inside(rings: &[Vec<Point2>], p: Point2) -> bool {
+    rings.iter().filter(|ring| contains(ring, p)).count() % 2 == 1
+}
+
+/// Do two shapes share any ground?
+///
+/// Each shape is a set of rings as [`inside`] reads them. Shapes that only
+/// touch along an edge do not overlap.
+pub fn overlap(a: &[Vec<Point2>], b: &[Vec<Point2>]) -> bool {
+    let (Some((alo, ahi)), Some((blo, bhi))) = (bounds(a), bounds(b)) else {
+        return false;
+    };
+    if alo[0] > bhi[0] || blo[0] > ahi[0] || alo[1] > bhi[1] || blo[1] > ahi[1] {
+        return false;
+    }
+    // Boundaries that cross: the shapes overlap on either side of the
+    // crossing.
+    for ra in a {
+        for i in 0..ra.len() {
+            let (p, q) = (ra[i], ra[(i + 1) % ra.len()]);
+            // Most edges of a large shape are nowhere near a small one.
+            if p[0].max(q[0]) < blo[0] || p[0].min(q[0]) > bhi[0] || p[1].max(q[1]) < blo[1] || p[1].min(q[1]) > bhi[1] {
+                continue;
+            }
+            for rb in b {
+                for j in 0..rb.len() {
+                    if cross(p, q, rb[j], rb[(j + 1) % rb.len()]) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    // Boundaries that do not cross: one shape lies wholly inside the other,
+    // or they are apart. Any one point of each tells which.
+    let first = |rings: &[Vec<Point2>]| rings.iter().find_map(|r| r.first().copied());
+    first(a).is_some_and(|p| inside(b, p)) || first(b).is_some_and(|p| inside(a, p))
+}
+
+/// Do two segments cross at a point interior to both?
+fn cross(p: Point2, q: Point2, r: Point2, s: Point2) -> bool {
+    let side = |a: Point2, b: Point2, c: Point2| (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    let (d1, d2) = (side(p, q, r), side(p, q, s));
+    let (d3, d4) = (side(r, s, p), side(r, s, q));
+    (d1 > 0.0) != (d2 > 0.0) && (d3 > 0.0) != (d4 > 0.0) && d1 != 0.0 && d2 != 0.0 && d3 != 0.0 && d4 != 0.0
+}
+
 /// Where to write a parcel's label: a point inside its largest ring and
 /// outside every other ring that lies within it (its holes).
 ///
@@ -186,5 +235,23 @@ mod tests {
         let (lo, hi) = bounds(&[square(0.0, 0.0, 5.0), square(50.0, 50.0, 40.0)]).unwrap();
         assert_eq!((lo, hi), ([0.0, 0.0], [90.0, 90.0]));
         assert!(bounds(&[]).is_none());
+    }
+
+    #[test]
+    fn shapes_overlap_when_they_cross_or_one_holds_the_other() {
+        let a = vec![square(0.0, 0.0, 10.0)];
+        assert!(overlap(&a, &[square(5.0, 5.0, 10.0)]), "crossing");
+        assert!(overlap(&a, &[square(2.0, 2.0, 3.0)]), "the other inside");
+        assert!(overlap(&[square(2.0, 2.0, 3.0)], &a), "inside the other");
+        assert!(!overlap(&a, &[square(20.0, 0.0, 5.0)]), "apart");
+        assert!(!overlap(&a, &[square(10.0, 0.0, 5.0)]), "sharing an edge only");
+    }
+
+    #[test]
+    fn a_shape_sitting_in_the_hole_of_another_does_not_overlap_it() {
+        let ring = vec![square(0.0, 0.0, 10.0), square(3.0, 3.0, 4.0)];
+        assert!(!overlap(&ring, &[square(4.0, 4.0, 2.0)]));
+        assert!(overlap(&ring, &[square(1.0, 1.0, 1.0)]));
+        assert!(inside(&ring, [1.0, 1.0]) && !inside(&ring, [5.0, 5.0]));
     }
 }

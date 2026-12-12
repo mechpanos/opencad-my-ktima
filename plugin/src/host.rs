@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use ocs_plugin_api::dialog::DialogValue;
+use ocs_plugin_api::host::acadrust::types::Color;
 use ocs_plugin_api::host::{EntityType, Handle, HostApi, LayerConfig, PluginRequestSender};
 use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
 
@@ -61,6 +62,16 @@ impl Host {
     pub fn ensure_layer(&self, name: &str) {
         self.send(PluginRequest::AddLayer(LayerConfig {
             name: name.to_string(),
+            ..LayerConfig::default()
+        }));
+    }
+
+    /// Make sure a layer exists, giving it a colour when it is created here.
+    /// An existing layer is left exactly as it is.
+    pub fn ensure_layer_coloured(&self, name: &str, colour: u8) {
+        self.send(PluginRequest::AddLayer(LayerConfig {
+            name: name.to_string(),
+            color: Some(Color::Index(colour)),
             ..LayerConfig::default()
         }));
     }

@@ -117,7 +117,7 @@ pub fn by_window(endpoint: &str, a: Point2, b: Point2, offset: usize) -> String 
 const COMMON: &str = "outFields=KAEK,AREA,PERIMETER&returnGeometry=true&outSR=2100";
 
 /// Percent-encode a query value.
-fn encode(value: &str) -> String {
+pub(crate) fn encode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
         match byte {
@@ -132,11 +132,18 @@ fn encode(value: &str) -> String {
 
 /// Read a query answer.
 pub fn parse(body: &str) -> Result<Page, ServiceError> {
-    let json: serde_json::Value =
+    let (features, more) = answer(body)?;
+    let parcels = features.iter().filter_map(parcel).collect();
+    Ok(Page { parcels, more })
+}
+
+/// The features of a query answer, and whether the service held some back.
+/// Every layer this crate asks — parcels, forest map, protected areas —
+/// answers in this one shape.
+pub(crate) fn answer(body: &str) -> Result<(Vec<serde_json::Value>, bool), ServiceError> {
+    let mut json: serde_json::Value =
         serde_json::from_str(body).map_err(|_| ServiceError::Malformed)?;
 
-    // A refusal arrives with HTTP 200 and an `error` object. Read as an empty
-    // answer it would be reported as "no parcel here", which is false.
     if let Some(error) = json.get("error") {
         let code = error.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
         if code == 498 || code == 499 {
@@ -150,30 +157,30 @@ pub fn parse(body: &str) -> Result<Page, ServiceError> {
         return Err(ServiceError::Refused { code, message });
     }
 
-    let features = json
-        .get("features")
-        .and_then(|f| f.as_array())
-        .ok_or(ServiceError::Malformed)?;
-
-    let parcels = features.iter().filter_map(parcel).collect();
     let more = json
         .get("exceededTransferLimit")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    Ok(Page { parcels, more })
+    match json.get_mut("features").map(serde_json::Value::take) {
+        Some(serde_json::Value::Array(features)) => Ok((features, more)),
+        _ => Err(ServiceError::Malformed),
+    }
 }
 
-/// One feature as a parcel; `None` when it has no usable outline.
+/// The rings of a feature's geometry. Empty when it has none.
+pub(crate) fn rings(feature: &serde_json::Value) -> Vec<Vec<Point2>> {
+    feature
+        .get("geometry")
+        .and_then(|g| g.get("rings"))
+        .and_then(|r| r.as_array())
+        .map(|rings| rings.iter().filter_map(ring).collect())
+        .unwrap_or_default()
+}
+
 fn parcel(feature: &serde_json::Value) -> Option<Parcel> {
     let attributes = feature.get("attributes");
     let attribute = |name: &str| attributes.and_then(|a| a.get(name));
-    let rings: Vec<Vec<Point2>> = feature
-        .get("geometry")?
-        .get("rings")?
-        .as_array()?
-        .iter()
-        .filter_map(ring)
-        .collect();
+    let rings = rings(feature);
     if rings.is_empty() {
         return None;
     }
