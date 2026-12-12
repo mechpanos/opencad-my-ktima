@@ -1,22 +1,28 @@
-//! The planning rules of a parcel, in a window: what may be built on it and
-//! by which decisions.
+//! The planning rules of a parcel: what may be built on it and by which
+//! decisions. The answer is written into the side panel, as a table.
 
-use ocs_plugin_api::dialog::{DialogControl, DialogDef, DialogResponse, DialogValue, TextStyle};
-
-use ktima_engine::geom::{self, Point2};
+use ktima_engine::geom;
 use ktima_engine::planning::{self, Decision, Hit, Source};
 
 use crate::draw;
 use crate::host::Host;
 
-/// The pick-list of documents in the window.
-const OPEN: &str = "ktm_open";
-
-/// Something the window offers to open in the browser.
+/// Something to open in the browser: an issue of the Gazette, a diagram.
 #[derive(Debug, Clone, PartialEq)]
-struct Document {
-    title: String,
-    url: String,
+pub struct Document {
+    pub title: String,
+    pub url: String,
+}
+
+/// What was found for one parcel.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Found {
+    pub kaek: String,
+    /// One line about the whole: how much was found, what did not answer.
+    pub summary: String,
+    /// The table: what a rule is called, and what it says.
+    pub rows: Vec<Vec<String>>,
+    pub documents: Vec<Document>,
 }
 
 /// Look up the planning rules at a parcel and show them. `code` of `None`
@@ -68,7 +74,7 @@ pub fn run(host: &Host, code: Option<String>, get: &dyn Fn(&str) -> Result<Strin
     let rules: Vec<&Hit> = hits.iter().filter(|h| h.source != Source::Diagrams).collect();
     let documents = documents(&hits);
     host.info(&format!(
-        "My Ktima: {} — {}.",
+        "My Ktima: {} — {}. Τα αποτελέσματα είναι στη λίστα, στον πίνακα «Πολεοδομικά στοιχεία».",
         parcel.kaek,
         match (rules.len(), documents.len()) {
             (0, 0) => "δεν βρέθηκαν πολεοδομικά στοιχεία".to_string(),
@@ -76,27 +82,40 @@ pub fn run(host: &Host, code: Option<String>, get: &dyn Fn(&str) -> Result<Strin
         }
     ));
 
-    // The window stays up for as long as the user keeps opening documents
-    // from it.
-    loop {
-        let DialogResponse::Submitted(values) = host.show_dialog(window(&parcel.kaek, at, &rules, &documents, &failed))
-        else {
-            return;
-        };
-        let Some(DialogValue::Choice { index, .. }) = values.get(OPEN) else {
-            return;
-        };
-        let Some(document) = documents.get(*index) else {
-            return;
-        };
-        match crate::panel::open(&document.url) {
-            Ok(()) => host.info(&format!("My Ktima: {} — {}", document.title, document.url)),
-            Err(e) => host.error(&format!(
-                "My Ktima: ο browser δεν άνοιξε ({e}). Η διεύθυνση: {}",
-                document.url
-            )),
+    let mut summary = match (rules.len(), documents.len()) {
+        (0, 0) => "δεν βρέθηκαν ψηφιοποιημένα πολεοδομικά στοιχεία".to_string(),
+        (rules, documents) => format!("{rules} ρυθμίσεις, {documents} έγγραφα"),
+    };
+    if !failed.is_empty() {
+        summary.push_str(&format!(" · δεν απάντησε: {}", failed.join(", ")));
+    }
+    crate::panel::show_plan(
+        host,
+        Found {
+            kaek: parcel.kaek.clone(),
+            summary,
+            rows: rows(&rules),
+            documents,
+        },
+    );
+}
+
+/// The table: for each rule a line naming it and the issue that set it,
+/// then a line for each thing it says.
+fn rows(rules: &[&Hit]) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    for hit in rules {
+        let issue = hit
+            .decision
+            .as_ref()
+            .map(|d| format!("ΦΕΚ {}", d.issue))
+            .unwrap_or_default();
+        out.push(vec![hit.layer.clone(), issue]);
+        for (name, value) in &hit.values {
+            out.push(vec![format!("- {name}"), value.clone()]);
         }
     }
+    out
 }
 
 /// What there is to open: the issue of the Gazette behind each decision,
@@ -154,68 +173,6 @@ fn shorten(text: &str, most: usize) -> String {
     cut
 }
 
-/// The window.
-fn window(kaek: &str, at: Point2, rules: &[&Hit], documents: &[Document], failed: &[String]) -> DialogDef {
-    let styled = |text: String, style| DialogControl::StyledText {
-        text,
-        style,
-        align_h: None,
-    };
-    let mut dialog = DialogDef::new(format!("Πολεοδομικά στοιχεία — {kaek}"))
-        .width(640.0)
-        .with_control(styled(
-            format!(
-                "Ό,τι ισχύει στο σημείο {:.2}, {:.2} — ένα σημείο μέσα στο γεωτεμάχιο. Ένα γεωτεμάχιο \
-                 που το τέμνει όριο ζώνης μπορεί να υπάγεται και σε άλλες ρυθμίσεις.",
-                at[0], at[1]
-            ),
-            TextStyle::Muted,
-        ));
-    for name in failed {
-        dialog = dialog.with_control(styled(
-            format!("Η υπηρεσία «{name}» δεν απάντησε· τα παρακάτω δεν την περιλαμβάνουν."),
-            TextStyle::Warning,
-        ));
-    }
-    if rules.is_empty() {
-        dialog = dialog.with_control(styled(
-            "Δεν βρέθηκαν ψηφιοποιημένες πολεοδομικές ρυθμίσεις στο σημείο αυτό. Η περιοχή μπορεί να \
-             είναι εκτός σχεδίου ή να μην έχει ακόμη καταχωριστεί στην υπηρεσία του ΤΕΕ."
-                .to_string(),
-            TextStyle::Normal,
-        ));
-    }
-    for hit in rules {
-        dialog = dialog.with_control(styled(hit.layer.clone(), TextStyle::Strong));
-        if !hit.values.is_empty() {
-            let lines: Vec<String> = hit.values.iter().map(|(k, v)| format!("{k}: {v}")).collect();
-            dialog = dialog.with_control(styled(lines.join("\n"), TextStyle::Normal));
-        }
-        if let Some(decision) = &hit.decision {
-            dialog = dialog.with_control(styled(format!("ΦΕΚ {}", decision_words(decision)), TextStyle::Muted));
-        }
-    }
-    if documents.is_empty() {
-        return dialog.submit_label("Κλείσιμο").cancel_label("");
-    }
-    dialog
-        .with_control(styled("Έγγραφα".to_string(), TextStyle::Heading))
-        .with_control(DialogControl::Choice {
-            id: OPEN.to_string(),
-            label: "Έγγραφο".to_string(),
-            options: documents.iter().map(|d| shorten(&d.title, 90)).collect(),
-            default_index: 0,
-        })
-        .with_control(styled(
-            "Τα στοιχεία προέρχονται από την υπηρεσία χαρτών του ΤΕΕ και είναι ενδεικτικά· \
-             ισχύει το κείμενο του ΦΕΚ και η βεβαίωση της Υπηρεσίας Δόμησης."
-                .to_string(),
-            TextStyle::Muted,
-        ))
-        .submit_label("Άνοιγμα εγγράφου")
-        .cancel_label("Κλείσιμο")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,39 +192,18 @@ mod tests {
         }
     }
 
-    fn texts(dialog: &DialogDef) -> Vec<String> {
-        dialog
-            .rows
-            .iter()
-            .flat_map(|row| &row.controls)
-            .filter_map(|c| match c {
-                DialogControl::StyledText { text, .. } => Some(text.clone()),
-                _ => None,
-            })
-            .collect()
-    }
-
     #[test]
-    fn the_window_lists_each_rule_with_its_values_and_its_decision() {
-        let rule = hit(Source::TownPlans, "Συντελεστής Δόμησης", &[("Τιμή Σ.Δ", "2")], "769Δ/2003", &[]);
-        let documents = documents(std::slice::from_ref(&rule));
-        let dialog = window("060690203004", [1.0, 2.0], &[&rule], &documents, &[]);
-        let texts = texts(&dialog);
-        assert!(texts.contains(&"Συντελεστής Δόμησης".to_string()));
-        assert!(texts.contains(&"Τιμή Σ.Δ: 2".to_string()));
-        assert!(texts.iter().any(|t| t.starts_with("ΦΕΚ 769Δ/2003 · ΑΠΟΦΑΣΗ ΝΟΜΑΡΧΗ")));
-        assert_eq!(dialog.submit_label, "Άνοιγμα εγγράφου");
-        assert_eq!(dialog.cancel_label, "Κλείσιμο");
-    }
-
-    #[test]
-    fn a_point_with_no_rules_says_so_and_has_nothing_to_open() {
-        let dialog = window("060690203004", [1.0, 2.0], &[], &[], &["πολεοδομική πληροφορία".to_string()]);
-        let texts = texts(&dialog);
-        assert!(texts.iter().any(|t| t.starts_with("Δεν βρέθηκαν ψηφιοποιημένες")));
-        assert!(texts.iter().any(|t| t.contains("«πολεοδομική πληροφορία» δεν απάντησε")));
-        assert_eq!(dialog.submit_label, "Κλείσιμο");
-        assert!(dialog.cancel_label.is_empty());
+    fn the_table_names_each_rule_with_its_issue_and_lists_what_it_says() {
+        let ratio = hit(Source::TownPlans, "Συντελεστής Δόμησης", &[("Τιμή Σ.Δ", "2")], "769Δ/2003", &[]);
+        let limit = hit(Source::TownPlans, "Καθορισμένο Όριο Οικισμού", &[], "63Α/1940", &[]);
+        assert_eq!(
+            rows(&[&ratio, &limit]),
+            [
+                vec!["Συντελεστής Δόμησης".to_string(), "ΦΕΚ 769Δ/2003".to_string()],
+                vec!["- Τιμή Σ.Δ".to_string(), "2".to_string()],
+                vec!["Καθορισμένο Όριο Οικισμού".to_string(), "ΦΕΚ 63Α/1940".to_string()],
+            ]
+        );
     }
 
     #[test]

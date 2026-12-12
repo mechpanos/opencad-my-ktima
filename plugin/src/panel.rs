@@ -25,6 +25,7 @@ use ktima_engine::{geom, wgs84};
 
 use crate::draw::{self, Drawn, DrawnZone};
 use crate::host::{self, Host};
+use crate::plan::Found;
 
 pub const PANEL_ID: &str = "myktima_parcels";
 const TITLE: &str = "My Ktima";
@@ -64,6 +65,13 @@ const SELECT: &str = "ktm_select";
 const MAP: &str = "ktm_map";
 const ZONES: &str = "ktm_zones";
 const PLAN: &str = "ktm_plan";
+// The planning rules last looked up.
+const PLAN_TITLE: &str = "ktm_plan_title";
+const PLAN_TABLE: &str = "ktm_plan_table";
+const PLAN_PICK: &str = "ktm_plan_document";
+const PLAN_OPEN: &str = "ktm_plan_open";
+/// What the planning table is headed with before anything was looked up.
+const NO_PLAN: &str = "Πατήστε «Πολεοδομικά» για το γεωτεμάχιο του καταλόγου.";
 const REFRESH: &str = "ktm_refresh";
 
 /// What the pick-list and the table say when the drawing has no parcels.
@@ -88,6 +96,10 @@ struct State {
     /// themes that answered. A parcel with no zone over it is clear of a
     /// theme only if it is here with it.
     checked: HashMap<String, Vec<Theme>>,
+    /// The planning rules last looked up, and which of their documents the
+    /// pick-list is on.
+    plan: Option<Found>,
+    document: usize,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -152,6 +164,33 @@ fn layout() -> PanelDef {
                 ]),
             ])
             .collect(),
+            collapsed: false,
+        })
+        .with_control(DialogControl::Label {
+            id: PLAN_TITLE.to_string(),
+            text: NO_PLAN.to_string(),
+            align_h: None,
+        })
+        .with_control(DialogControl::Table {
+            id: PLAN_TABLE.to_string(),
+            label: Some("Πολεοδομικά στοιχεία".to_string()),
+            headers: vec!["Ρύθμιση".to_string(), "Τιμή".to_string()],
+            rows: Vec::new(),
+            allow_add: false,
+            allow_delete: false,
+        })
+        .with_control(DialogControl::Fields {
+            id: "ktm_documents".to_string(),
+            title: Some("Έγγραφα πολεοδομικών".to_string()),
+            controls: vec![
+                DialogControl::Choice {
+                    id: PLAN_PICK.to_string(),
+                    label: "Έγγραφο".to_string(),
+                    options: vec![NONE.to_string()],
+                    default_index: 0,
+                },
+                DialogControl::row(vec![button(PLAN_OPEN, "Άνοιγμα εγγράφου", None)]),
+            ],
             collapsed: false,
         })
         .with_control(DialogControl::Table {
@@ -244,6 +283,7 @@ fn refresh(host: &Host) {
         state.parcels = parcels;
         let mut values = list_values(&state.parcels, state.picked.as_deref());
         values.extend(fact_values(state));
+        values.extend(plan_values(state.plan.as_ref(), state.document));
         values
     });
     // The particulars are for reading. Being enabled or not is itself a
@@ -328,9 +368,20 @@ fn fact_values(state: &State) -> HashMap<String, DialogValue> {
 
 fn act(host: &Host, control: &str, action: &str, value: Option<DialogValue>) {
     if control == PICK {
-        if let Some(DialogValue::Choice { text, .. }) = value {
+        if let Some(DialogValue::Choice { index, text }) = value {
             let values = with_state(|state| {
-                state.picked = state.parcels.iter().find(|p| p.kaek == text).map(|p| p.kaek.clone());
+                // By what the entry says; by where it stands if the list on
+                // screen is a moment behind the drawing. A pick that matches
+                // nothing leaves the panel where it was.
+                let chosen = state
+                    .parcels
+                    .iter()
+                    .find(|p| p.kaek == text)
+                    .or_else(|| state.parcels.get(index))
+                    .map(|p| p.kaek.clone());
+                if chosen.is_some() {
+                    state.picked = chosen;
+                }
                 fact_values(state)
             });
             host.update_panel(PANEL_ID, values);
@@ -338,7 +389,29 @@ fn act(host: &Host, control: &str, action: &str, value: Option<DialogValue>) {
         }
         return;
     }
+    if control == PLAN_PICK {
+        if let Some(DialogValue::Choice { index, .. }) = value {
+            with_state(|state| state.document = index);
+        }
+        return;
+    }
     if action != "click" {
+        return;
+    }
+    if control == PLAN_OPEN {
+        let document = with_state(|state| {
+            state.plan.as_ref().and_then(|plan| plan.documents.get(state.document).cloned())
+        });
+        match document {
+            None => host.info("My Ktima: δεν υπάρχει έγγραφο να ανοίξει. Πατήστε πρώτα «Πολεοδομικά»."),
+            Some(document) => match open(&document.url) {
+                Ok(()) => host.info(&format!("My Ktima: {} — {}", document.title, document.url)),
+                Err(e) => host.error(&format!(
+                    "My Ktima: ο browser δεν άνοιξε ({e}). Η διεύθυνση: {}",
+                    document.url
+                )),
+            },
+        }
         return;
     }
     if control == REFRESH {
@@ -432,6 +505,47 @@ fn ask_admin(host: &Host) {
     if let Some(values) = values {
         host.update_panel(PANEL_ID, values);
     }
+}
+
+/// Write the planning rules just looked up into the panel and bring the
+/// panel into view.
+pub fn show_plan(host: &Host, found: Found) {
+    let values = with_state(|state| {
+        // The table is about this parcel; the rest of the panel follows it.
+        if state.parcels.iter().any(|p| p.kaek == found.kaek) {
+            state.picked = Some(found.kaek.clone());
+        }
+        state.plan = Some(found);
+        state.document = 0;
+        let mut values = list_values(&state.parcels, state.picked.as_deref());
+        values.extend(fact_values(state));
+        values.extend(plan_values(state.plan.as_ref(), 0));
+        values
+    });
+    host.update_panel(PANEL_ID, values);
+    host.show_panel(PANEL_ID);
+    ask_admin(host);
+}
+
+/// The planning table, its heading and its documents.
+fn plan_values(plan: Option<&Found>, document: usize) -> HashMap<String, DialogValue> {
+    let (title, rows, mut options) = match plan {
+        None => (NO_PLAN.to_string(), Vec::new(), Vec::new()),
+        Some(found) => (
+            format!("{} · {}", found.kaek, found.summary),
+            found.rows.clone(),
+            found.documents.iter().map(|d| d.title.clone()).collect(),
+        ),
+    };
+    let selected_index = if document < options.len() { document } else { 0 };
+    if options.is_empty() {
+        options.push(NONE.to_string());
+    }
+    HashMap::from([
+        (PLAN_TITLE.to_string(), DialogValue::Text(title)),
+        (PLAN_TABLE.to_string(), DialogValue::Table(rows)),
+        (PLAN_PICK.to_string(), DialogValue::ChoiceOptions { options, selected_index }),
+    ])
 }
 
 /// Note that these parcels were checked against the zone layers, of which
@@ -541,7 +655,7 @@ mod tests {
         // The host keeps the user's place in a panel only while the panel
         // it is told about does not change.
         assert_eq!(layout(), layout());
-        assert_eq!(button_labels().len(), 10);
+        assert_eq!(button_labels().len(), 11);
     }
 
     #[test]
@@ -632,6 +746,33 @@ mod tests {
             rings: vec![vec![[5.0, 5.0], [50.0, 5.0], [50.0, 50.0], [5.0, 50.0]]],
         }];
         assert_eq!(text(&fact_values(&state), "ktm_forest"), "ΔΑ");
+    }
+
+    #[test]
+    fn the_planning_table_says_whose_it_is_and_offers_its_documents() {
+        let empty = plan_values(None, 0);
+        assert_eq!(text(&empty, PLAN_TITLE), NO_PLAN);
+        assert_eq!(empty[PLAN_TABLE], DialogValue::Table(Vec::new()));
+
+        let found = Found {
+            kaek: "151775402005".into(),
+            summary: "8 ρυθμίσεις, 2 έγγραφα".into(),
+            rows: vec![vec!["Συντελεστής Δόμησης".into(), "ΦΕΚ 769Δ/2003".into()]],
+            documents: vec![
+                crate::plan::Document { title: "ΦΕΚ 769Δ/2003".into(), url: "https://example.test/a".into() },
+                crate::plan::Document { title: "ΦΕΚ 63Α/1940".into(), url: "https://example.test/b".into() },
+            ],
+        };
+        let values = plan_values(Some(&found), 1);
+        assert_eq!(text(&values, PLAN_TITLE), "151775402005 · 8 ρυθμίσεις, 2 έγγραφα");
+        assert_eq!(values[PLAN_TABLE], DialogValue::Table(found.rows.clone()));
+        assert_eq!(
+            values[PLAN_PICK],
+            DialogValue::ChoiceOptions {
+                options: vec!["ΦΕΚ 769Δ/2003".into(), "ΦΕΚ 63Α/1940".into()],
+                selected_index: 1,
+            }
+        );
     }
 
     #[test]
