@@ -1,22 +1,23 @@
-//! The side panel: the parcels of the drawing, as a list.
+//! The side panel: the parcels of the drawing.
 //!
-//! One row per parcel, with its area. Under it: what the cadastre stated,
-//! the municipality it lies in, and three things to do with it — look at it,
-//! select it, see it on a map. The municipality is asked for only when the
-//! row is opened, since most rows never are.
+//! A pick-list of the parcels, the particulars of the one picked — area,
+//! perimeter, the municipality it lies in — and buttons to look at it, select
+//! it or see it on a map. Under them, all the parcels in a table.
+//!
+//! The panel is built from the host's ordinary form controls, so it wears
+//! the editor's theme like the editor's own palettes do. Its layout is told
+//! to the host once; after that only values are written into it.
 //!
 //! The list is read from the drawing, never kept beside it: a parcel erased,
 //! undone or pasted in shows up or goes away at the next reading.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use ocs_plugin_api::dialog::PanelDef;
+use ocs_plugin_api::dialog::{DialogControl, DialogValue, PanelDef};
 use ocs_plugin_api::host::{HostApi, HostNotification};
-use ocs_plugin_api::scene::{StableId, SurfaceEvent};
-use ocs_plugin_api::widget::{WidgetChildren, WidgetPage, WidgetRevision, WidgetRow, WidgetSurface};
 
 use ktima_engine::admin::{self, Admin};
 use ktima_engine::{geom, wgs84};
@@ -27,42 +28,41 @@ use crate::host::{self, Host};
 pub const PANEL_ID: &str = "myktima_parcels";
 const TITLE: &str = "My Ktima";
 
-/// What a row does when it is pressed or opened.
-#[derive(Debug, Clone, PartialEq)]
-enum Node {
-    Refresh,
-    /// Start one of the commands that bring parcels in.
-    Command(&'static str),
-    /// Open: ask which municipality the parcel lies in.
-    Admin(String),
-    Focus(String),
-    Select(String),
-    Map(String),
-}
+// Controls.
+const SUMMARY: &str = "ktm_summary";
+const PICK: &str = "ktm_parcel";
+const TABLE: &str = "ktm_parcels";
+/// The particulars of the picked parcel: control and what it is called.
+const FACTS: [(&str, &str); 6] = [
+    ("ktm_area", "Εμβαδόν"),
+    ("ktm_perimeter", "Περίμετρος"),
+    ("ktm_fetched", "Λήψη"),
+    ("ktm_municipality", "Δήμος"),
+    ("ktm_unit", "Δημ. ενότητα"),
+    ("ktm_community", "Κοινότητα"),
+];
+/// Buttons that start a command: control, what it says, the command.
+const COMMANDS: [(&str, &str, &str); 4] = [
+    ("ktm_by_code", "ΚΑΕΚ…", "KTM_KAEK"),
+    ("ktm_by_point", "Σημείο", "KTM_POINT"),
+    ("ktm_by_window", "Παράθυρο", "KTM_WINDOW"),
+    ("ktm_help", "Βοήθεια", "KTM_HELP"),
+];
+const FOCUS: &str = "ktm_focus";
+const SELECT: &str = "ktm_select";
+const MAP: &str = "ktm_map";
+const REFRESH: &str = "ktm_refresh";
 
-// Rows that are always there.
-const ROW_SUMMARY: u64 = 1;
-const ROW_BY_CODE: u64 = 2;
-const ROW_BY_POINT: u64 = 3;
-const ROW_BY_WINDOW: u64 = 4;
-const ROW_REFRESH: u64 = 5;
-const ROW_HELP: u64 = 6;
-/// A parcel's rows are numbered from its key times this, so that they stay
-/// the same rows — open or closed — from one reading to the next.
-const ROWS_PER_PARCEL: u64 = 16;
-const SLOT_FACTS: u64 = 1;
-const SLOT_ADMIN: u64 = 2;
-const SLOT_ADMIN_FIRST: u64 = 3; // three rows: 3, 4, 5
-const SLOT_FOCUS: u64 = 6;
-const SLOT_SELECT: u64 = 7;
-const SLOT_MAP: u64 = 8;
+/// What the pick-list and the table say when the drawing has no parcels.
+const NONE: &str = "—";
+/// What a municipality field says while it is being asked for.
+const ASKING: &str = "…";
 
 #[derive(Default)]
 struct State {
-    /// The revision the host holds.
-    revision: u64,
-    nodes: HashMap<u64, Node>,
     parcels: Vec<Drawn>,
+    /// The code of the parcel the pick-list is on.
+    picked: Option<String>,
     /// Municipalities already asked for, by parcel code.
     admin: HashMap<String, Admin>,
 }
@@ -74,9 +74,69 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
     f(guard.get_or_insert_with(State::default))
 }
 
+fn button(id: &str, label: &str) -> DialogControl {
+    DialogControl::Button {
+        id: id.to_string(),
+        label: label.to_string(),
+        action: None,
+        align_h: None,
+        width: None,
+    }
+}
+
+/// The layout of the panel. It never changes; the host keeps what the user
+/// has open and picked for as long as it is told the same thing.
+fn layout() -> PanelDef {
+    let command = |i: usize| button(COMMANDS[i].0, COMMANDS[i].1);
+    PanelDef::new(PANEL_ID, TITLE)
+        .with_width(320.0)
+        .with_control(DialogControl::Label {
+            id: SUMMARY.to_string(),
+            text: "Κανένα γεωτεμάχιο στο σχέδιο".to_string(),
+            align_h: None,
+        })
+        .with_control(DialogControl::Fields {
+            id: "ktm_add".to_string(),
+            title: Some("Προσθήκη γεωτεμαχίων".to_string()),
+            controls: vec![DialogControl::row(vec![command(0), command(1), command(2)])],
+            collapsed: false,
+        })
+        .with_control(DialogControl::Fields {
+            id: "ktm_one".to_string(),
+            title: Some("Γεωτεμάχιο".to_string()),
+            controls: std::iter::once(DialogControl::Choice {
+                id: PICK.to_string(),
+                label: "ΚΑΕΚ".to_string(),
+                options: vec![NONE.to_string()],
+                default_index: 0,
+            })
+            .chain(FACTS.iter().map(|(id, label)| DialogControl::Text {
+                id: id.to_string(),
+                label: label.to_string(),
+                default: String::new(),
+            }))
+            .chain(std::iter::once(DialogControl::row(vec![
+                button(FOCUS, "Εστίαση"),
+                button(SELECT, "Επιλογή"),
+                button(MAP, "Χάρτης"),
+            ])))
+            .collect(),
+            collapsed: false,
+        })
+        .with_control(DialogControl::Table {
+            id: TABLE.to_string(),
+            label: Some("Όλα τα γεωτεμάχια".to_string()),
+            headers: vec!["ΚΑΕΚ".to_string(), "Εμβαδόν".to_string()],
+            rows: Vec::new(),
+            allow_add: false,
+            allow_delete: false,
+        })
+        .with_control(DialogControl::row(vec![button(REFRESH, "Ανανέωση"), command(3)]))
+}
+
 /// Tell the host about the panel. Safe to repeat.
 pub fn register(host: &mut dyn HostApi) {
-    host.register_panel(PanelDef::new(PANEL_ID, TITLE).with_width(300.0));
+    host.register_panel(layout());
 }
 
 /// Show the panel and bring it up to date.
@@ -86,7 +146,7 @@ pub fn show(host: &mut dyn HostApi) {
     schedule();
 }
 
-/// Read the drawing again and rewrite the list — soon, and once, however
+/// Read the drawing again and rewrite the panel — soon, and once, however
 /// many times this is called in the meantime.
 pub fn schedule() {
     static PENDING: AtomicBool = AtomicBool::new(false);
@@ -105,15 +165,15 @@ pub fn schedule() {
 /// What the host tells the plugin, as far as the panel cares.
 pub fn on_notification(notification: HostNotification) {
     match notification {
-        HostNotification::PanelSurfaceEvent { panel_id, event, .. } if panel_id == PANEL_ID => {
-            let (SurfaceEvent::NodeActivated { node } | SurfaceEvent::NodeExpanded { node }) = event
-            else {
-                return;
-            };
-            let id = node.0;
+        HostNotification::PanelAction {
+            panel_id,
+            control_id,
+            action,
+            value,
+        } if panel_id == PANEL_ID => {
             std::thread::spawn(move || {
                 if let Some(host) = host::remembered() {
-                    act(&host, id);
+                    act(&host, &control_id, &action, value);
                 }
             });
         }
@@ -137,56 +197,133 @@ pub fn on_notification(notification: HostNotification) {
 }
 
 fn refresh(host: &Host) {
-    // No drawing reads as no parcels: the list then says how to get some.
+    // No drawing reads as no parcels.
     let entities = host.tagged_entities(draw::XDATA_APP).unwrap_or_default();
     let parcels = draw::drawn(&entities);
-    with_state(|state| {
-        let (mut surface, nodes) = rows(&parcels, &state.admin, state.revision + 1);
-        let revision = match host.publish_rows(PANEL_ID, surface.clone()) {
-            Ok(revision) => Some(revision),
-            // The host is ahead of what was counted here — a panel from an
-            // earlier run of the plugin, say. Go one past what it holds.
-            Err(Some(held)) => {
-                surface.revision = WidgetRevision(held + 1);
-                host.publish_rows(PANEL_ID, surface).ok()
-            }
-            Err(None) => None,
-        };
-        if let Some(revision) = revision {
-            state.revision = revision;
-            state.nodes = nodes;
-            state.parcels = parcels;
-        }
+    let values = with_state(|state| {
+        // Stay on the parcel the user was on, if it is still there.
+        let still = state
+            .picked
+            .as_ref()
+            .filter(|code| parcels.iter().any(|p| &p.kaek == *code))
+            .cloned();
+        state.picked = still.or_else(|| parcels.first().map(|p| p.kaek.clone()));
+        state.parcels = parcels;
+        let mut values = list_values(&state.parcels, state.picked.as_deref());
+        values.extend(fact_values(state));
+        values
     });
+    // The particulars are for reading. Being enabled or not is itself a
+    // value of the control, so it goes in a write of its own.
+    host.update_panel(
+        PANEL_ID,
+        FACTS.iter().map(|(id, _)| (id.to_string(), DialogValue::Enabled(false))).collect(),
+    );
+    host.update_panel(PANEL_ID, values);
+    ask_admin(host);
 }
 
-fn act(host: &Host, id: u64) {
-    let Some(node) = with_state(|state| state.nodes.get(&id).cloned()) else {
+/// The summary line, the pick-list and the table.
+fn list_values(parcels: &[Drawn], picked: Option<&str>) -> HashMap<String, DialogValue> {
+    let summary = match parcels.len() {
+        0 => "Κανένα γεωτεμάχιο στο σχέδιο".to_string(),
+        1 => format!("1 γεωτεμάχιο · {}", draw::area_text(area(&parcels[0]))),
+        n => format!("{n} γεωτεμάχια · {}", draw::area_text(parcels.iter().map(area).sum())),
+    };
+    let mut options: Vec<String> = parcels.iter().map(|p| p.kaek.clone()).collect();
+    if options.is_empty() {
+        options.push(NONE.to_string());
+    }
+    let selected_index = picked
+        .and_then(|code| parcels.iter().position(|p| p.kaek == code))
+        .unwrap_or(0);
+    let rows = parcels
+        .iter()
+        .map(|p| vec![p.kaek.clone(), draw::area_text(area(p))])
+        .collect();
+    HashMap::from([
+        (SUMMARY.to_string(), DialogValue::Text(summary)),
+        (PICK.to_string(), DialogValue::ChoiceOptions { options, selected_index }),
+        (TABLE.to_string(), DialogValue::Table(rows)),
+    ])
+}
+
+/// The particulars of the picked parcel.
+fn fact_values(state: &State) -> HashMap<String, DialogValue> {
+    let parcel = state
+        .picked
+        .as_ref()
+        .and_then(|code| state.parcels.iter().find(|p| &p.kaek == code));
+    let texts: [String; 6] = match parcel {
+        None => Default::default(),
+        Some(p) => {
+            let admin = match state.admin.get(&p.kaek) {
+                Some(a) => [a.municipality.clone(), a.unit.clone(), a.community.clone()]
+                    .map(|s| if s.is_empty() { NONE.to_string() } else { s }),
+                None => [ASKING.to_string(), ASKING.to_string(), ASKING.to_string()],
+            };
+            let [municipality, unit, community] = admin;
+            [
+                draw::area_text(area(p)),
+                if p.perimeter > 0.0 { format!("{:.2} μ.", p.perimeter) } else { NONE.to_string() },
+                if p.fetched.is_empty() { NONE.to_string() } else { p.fetched.clone() },
+                municipality,
+                unit,
+                community,
+            ]
+        }
+    };
+    FACTS
+        .iter()
+        .zip(texts)
+        .map(|((id, _), text)| (id.to_string(), DialogValue::Text(text)))
+        .collect()
+}
+
+fn act(host: &Host, control: &str, action: &str, value: Option<DialogValue>) {
+    if control == PICK {
+        if let Some(DialogValue::Choice { text, .. }) = value {
+            let values = with_state(|state| {
+                state.picked = state.parcels.iter().find(|p| p.kaek == text).map(|p| p.kaek.clone());
+                fact_values(state)
+            });
+            host.update_panel(PANEL_ID, values);
+            ask_admin(host);
+        }
+        return;
+    }
+    if action != "click" {
+        return;
+    }
+    if let Some((_, _, line)) = COMMANDS.iter().find(|(id, _, _)| *id == control) {
+        host.command(line);
+        return;
+    }
+    if control == REFRESH {
+        refresh(host);
+        return;
+    }
+    let picked = with_state(|state| {
+        state
+            .picked
+            .as_ref()
+            .and_then(|code| state.parcels.iter().find(|p| &p.kaek == code))
+            .cloned()
+    });
+    let Some(parcel) = picked else {
+        host.info("My Ktima: δεν υπάρχει γεωτεμάχιο στο σχέδιο. Προσθέστε ένα με ΚΑΕΚ, σημείο ή παράθυρο.");
         return;
     };
-    let parcel = |kaek: &str| {
-        with_state(|state| state.parcels.iter().find(|p| p.kaek == kaek).cloned())
-    };
-    match node {
-        Node::Refresh => refresh(host),
-        Node::Command(line) => host.command(line),
-        Node::Select(kaek) | Node::Focus(kaek) if parcel(&kaek).is_none() => {
-            host.error(&format!("My Ktima: το γεωτεμάχιο {kaek} δεν είναι πια στο σχέδιο."));
-            refresh(host);
+    match control {
+        SELECT => {
+            host.select(parcel.handles);
         }
-        Node::Select(kaek) => {
-            if let Some(p) = parcel(&kaek) {
-                host.select(p.handles);
+        FOCUS => {
+            if host.select(parcel.handles) {
+                host.command("ZOOM OBJECT");
             }
         }
-        Node::Focus(kaek) => {
-            if let Some(p) = parcel(&kaek) {
-                if host.select(p.handles) {
-                    host.command("ZOOM OBJECT");
-                }
-            }
-        }
-        Node::Map(kaek) => match parcel(&kaek).and_then(|p| geom::label_point(&p.rings)) {
+        MAP => match geom::label_point(&parcel.rings) {
             Some(at) => {
                 let (lat, lon) = wgs84::from_egsa87(at);
                 let url = format!("https://www.google.com/maps?q={lat:.6},{lon:.6}&t=k");
@@ -194,176 +331,58 @@ fn act(host: &Host, id: u64) {
                     host.error(&format!("My Ktima: δεν άνοιξε ο χάρτης ({e}). {url}"));
                 }
             }
-            None => host.error(&format!("My Ktima: το γεωτεμάχιο {kaek} δεν έχει περίγραμμα.")),
+            None => host.error(&format!(
+                "My Ktima: το γεωτεμάχιο {} δεν έχει περίγραμμα.",
+                parcel.kaek
+            )),
         },
-        // Opening the row is what asks. Once answered, the rows are there
-        // and asking again would only try to add them twice.
-        Node::Admin(kaek) => {
-            if !with_state(|state| state.admin.contains_key(&kaek)) {
-                load_admin(host, id, &kaek, parcel(&kaek));
-            }
-        }
+        _ => {}
     }
 }
 
-/// Ask which municipality a parcel lies in, and write it under its row.
-fn load_admin(host: &Host, row: u64, kaek: &str, parcel: Option<Drawn>) {
-    let found = parcel
-        .and_then(|p| geom::label_point(&p.rings))
+/// Ask which municipality the picked parcel lies in, unless that is known,
+/// and write it into the panel.
+fn ask_admin(host: &Host) {
+    let wanted = with_state(|state| {
+        let code = state.picked.clone()?;
+        if state.admin.contains_key(&code) {
+            return None;
+        }
+        state.parcels.iter().find(|p| p.kaek == code).cloned()
+    });
+    let Some(parcel) = wanted else {
+        return;
+    };
+    let found = geom::label_point(&parcel.rings)
         .ok_or_else(|| "το γεωτεμάχιο δεν έχει περίγραμμα".to_string())
         .and_then(|at| crate::http::get(&admin::url(admin::DEFAULT_ENDPOINT, at)))
         .and_then(|body| admin::parse(&body).map_err(|e| e.to_string()));
-    let base = row - SLOT_ADMIN;
-    let lines = match &found {
-        Ok(admin) => admin_lines(admin),
-        Err(e) => {
-            host.error(&format!("My Ktima: διοικητική υπαγωγή του {kaek}: {e}"));
-            vec!["Δεν ήταν δυνατή η λήψη — δοκιμάστε «Ανανέωση»".to_string()]
+    let values = with_state(|state| {
+        match found {
+            Ok(admin) => {
+                state.admin.insert(parcel.kaek.clone(), admin);
+            }
+            // A failure is not remembered: picking the parcel again, or
+            // «Ανανέωση», asks again.
+            Err(e) => host.error(&format!(
+                "My Ktima: διοικητική υπαγωγή του {}: {e}",
+                parcel.kaek
+            )),
         }
-    };
-    with_state(|state| {
-        let page = WidgetPage {
-            base_revision: WidgetRevision(state.revision),
-            parent: Some(StableId(row)),
-            after: None,
-            rows: lines
-                .into_iter()
-                .enumerate()
-                .map(|(i, label)| (StableId(base + SLOT_ADMIN_FIRST + i as u64), leaf(label, None)))
-                .collect(),
-            next: None,
-        };
-        if let Some(revision) = host.add_rows(PANEL_ID, page) {
-            state.revision = revision;
-        }
-        // A failure is not remembered: the next reading offers the row
-        // closed again, and opening it asks again.
-        if let Ok(admin) = found {
-            state.admin.insert(kaek.to_string(), admin);
-        }
+        // The user may have moved on to another parcel in the meantime.
+        (state.picked.as_deref() == Some(parcel.kaek.as_str())).then(|| {
+            let mut values = fact_values(state);
+            if !state.admin.contains_key(&parcel.kaek) {
+                for (id, _) in &FACTS[3..] {
+                    values.insert(id.to_string(), DialogValue::Text(NONE.to_string()));
+                }
+            }
+            values
+        })
     });
-}
-
-fn admin_lines(admin: &Admin) -> Vec<String> {
-    let lines: Vec<String> = [&admin.municipality, &admin.unit, &admin.community]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .cloned()
-        .collect();
-    if lines.is_empty() {
-        vec!["Δεν βρέθηκε δήμος στο σημείο αυτό".to_string()]
-    } else {
-        lines
+    if let Some(values) = values {
+        host.update_panel(PANEL_ID, values);
     }
-}
-
-fn leaf(label: impl Into<String>, action: Option<&str>) -> WidgetRow {
-    WidgetRow {
-        label: label.into(),
-        children: WidgetChildren::Leaf,
-        action: action.map(str::to_string),
-    }
-}
-
-/// The list for these parcels, and what each of its rows does.
-fn rows(
-    parcels: &[Drawn],
-    known: &HashMap<String, Admin>,
-    revision: u64,
-) -> (WidgetSurface, HashMap<u64, Node>) {
-    let mut rows: BTreeMap<StableId, WidgetRow> = BTreeMap::new();
-    let mut roots = Vec::new();
-    let mut nodes = HashMap::new();
-    let mut put = |rows: &mut BTreeMap<StableId, WidgetRow>, id: u64, row: WidgetRow, node: Option<Node>| {
-        rows.insert(StableId(id), row);
-        if let Some(node) = node {
-            nodes.insert(id, node);
-        }
-        StableId(id)
-    };
-
-    let summary = match parcels.len() {
-        0 => "Κανένα γεωτεμάχιο στο σχέδιο".to_string(),
-        1 => format!("1 γεωτεμάχιο · {}", draw::area_text(area(&parcels[0]))),
-        n => format!(
-            "{n} γεωτεμάχια · {}",
-            draw::area_text(parcels.iter().map(area).sum())
-        ),
-    };
-    roots.push(put(&mut rows, ROW_SUMMARY, leaf(summary, None), None));
-    for (id, label, command) in [
-        (ROW_BY_CODE, "Προσθήκη με ΚΑΕΚ…", "KTM_KAEK"),
-        (ROW_BY_POINT, "Προσθήκη με σημείο", "KTM_POINT"),
-        (ROW_BY_WINDOW, "Προσθήκη με παράθυρο", "KTM_WINDOW"),
-    ] {
-        roots.push(put(&mut rows, id, leaf(label, Some(command)), Some(Node::Command(command))));
-    }
-    roots.push(put(&mut rows, ROW_REFRESH, leaf("Ανανέωση λίστας", Some("refresh")), Some(Node::Refresh)));
-    roots.push(put(&mut rows, ROW_HELP, leaf("Βοήθεια", Some("KTM_HELP")), Some(Node::Command("KTM_HELP"))));
-
-    for parcel in parcels {
-        let base = parcel.key() * ROWS_PER_PARCEL;
-        let kaek = &parcel.kaek;
-        let mut children = Vec::new();
-
-        let mut facts = Vec::new();
-        if parcel.perimeter > 0.0 {
-            facts.push(format!("Περίμετρος {:.2} μ.", parcel.perimeter));
-        }
-        if !parcel.fetched.is_empty() {
-            facts.push(format!("λήψη {}", parcel.fetched));
-        }
-        if !facts.is_empty() {
-            children.push(put(&mut rows, base + SLOT_FACTS, leaf(facts.join(" · "), None), None));
-        }
-
-        let admin_children = match known.get(kaek) {
-            Some(admin) => WidgetChildren::Loaded(
-                admin_lines(admin)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, line)| put(&mut rows, base + SLOT_ADMIN_FIRST + i as u64, leaf(line, None), None))
-                    .collect(),
-            ),
-            None => WidgetChildren::Unloaded,
-        };
-        children.push(put(
-            &mut rows,
-            base + SLOT_ADMIN,
-            WidgetRow {
-                label: "Διοικητική υπαγωγή".to_string(),
-                children: admin_children,
-                action: None,
-            },
-            Some(Node::Admin(kaek.clone())),
-        ));
-
-        for (slot, label, action, node) in [
-            (SLOT_FOCUS, "Εστίαση στο σχέδιο", "focus", Node::Focus(kaek.clone())),
-            (SLOT_SELECT, "Επιλογή στο σχέδιο", "select", Node::Select(kaek.clone())),
-            (SLOT_MAP, "Άνοιγμα σε χάρτη", "map", Node::Map(kaek.clone())),
-        ] {
-            children.push(put(&mut rows, base + slot, leaf(label, Some(action)), Some(node)));
-        }
-
-        roots.push(put(
-            &mut rows,
-            base,
-            WidgetRow {
-                label: format!("{kaek} · {}", draw::area_text(area(parcel))),
-                children: WidgetChildren::Loaded(children),
-                action: None,
-            },
-            None,
-        ));
-    }
-
-    let surface = WidgetSurface {
-        revision: WidgetRevision(revision),
-        rows,
-        roots,
-    };
-    (surface, nodes)
 }
 
 /// The area the cadastre stated, or the one the outlines enclose when it
@@ -392,6 +411,25 @@ fn open(url: &str) -> std::io::Result<()> {
     command.arg(url).spawn().map(|_| ())
 }
 
+/// What every button of the panel says, for the help to be checked against.
+#[cfg(test)]
+pub fn button_labels() -> Vec<String> {
+    fn walk(controls: &[DialogControl], out: &mut Vec<String>) {
+        for control in controls {
+            match control {
+                DialogControl::Button { label, .. } => out.push(label.clone()),
+                DialogControl::Row { controls, .. }
+                | DialogControl::Column { controls, .. }
+                | DialogControl::Fields { controls, .. } => walk(controls, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&layout().controls, &mut out);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,80 +446,81 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_empty_drawing_still_offers_the_ways_to_bring_parcels_in() {
-        let (surface, nodes) = rows(&[], &HashMap::new(), 1);
-        surface.validate().expect("a list the host accepts");
-        assert_eq!(surface.rows[&StableId(ROW_SUMMARY)].label, "Κανένα γεωτεμάχιο στο σχέδιο");
-        assert_eq!(nodes[&ROW_BY_CODE], Node::Command("KTM_KAEK"));
-        assert_eq!(nodes[&ROW_REFRESH], Node::Refresh);
-        assert_eq!(nodes[&ROW_HELP], Node::Command("KTM_HELP"));
-        assert_eq!(surface.roots.len(), 6);
-    }
-
-    #[test]
-    fn each_parcel_is_a_row_with_its_area_and_its_three_actions() {
-        let parcels = [parcel("060690203004", 100, 618.7), parcel("060690203005", 200, 381.3)];
-        let (surface, nodes) = rows(&parcels, &HashMap::new(), 7);
-        surface.validate().expect("a list the host accepts");
-        assert_eq!(surface.revision, WidgetRevision(7));
-        assert_eq!(surface.rows[&StableId(ROW_SUMMARY)].label, "2 γεωτεμάχια · 1.000 τ.μ.");
-
-        let row = &surface.rows[&StableId(100 * ROWS_PER_PARCEL)];
-        assert_eq!(row.label, "060690203004 · 619 τ.μ.");
-        let WidgetChildren::Loaded(children) = &row.children else {
-            panic!("a parcel row has its details under it")
-        };
-        assert_eq!(children.len(), 5);
-        assert_eq!(nodes[&(100 * ROWS_PER_PARCEL + SLOT_FOCUS)], Node::Focus("060690203004".into()));
-        assert_eq!(nodes[&(200 * ROWS_PER_PARCEL + SLOT_MAP)], Node::Map("060690203005".into()));
-        // Pressing a row is only possible where the row says what it does.
-        for (id, row) in &surface.rows {
-            assert_eq!(row.action.is_some(), matches!(
-                nodes.get(&id.0),
-                Some(Node::Refresh | Node::Command(_) | Node::Focus(_) | Node::Select(_) | Node::Map(_))
-            ), "row {}", id.0);
+    fn text(values: &HashMap<String, DialogValue>, id: &str) -> String {
+        match &values[id] {
+            DialogValue::Text(s) => s.clone(),
+            other => panic!("{id} is {other:?}"),
         }
     }
 
     #[test]
-    fn the_municipality_waits_to_be_asked_for_and_is_then_kept() {
-        let parcels = [parcel("060690203004", 100, 618.7)];
-        let admin_row = StableId(100 * ROWS_PER_PARCEL + SLOT_ADMIN);
+    fn the_layout_is_the_same_every_time_it_is_told() {
+        // The host keeps the user's place in a panel only while the panel
+        // it is told about does not change.
+        assert_eq!(layout(), layout());
+        assert_eq!(button_labels().len(), 8);
+    }
 
-        let (closed, nodes) = rows(&parcels, &HashMap::new(), 1);
-        assert_eq!(closed.rows[&admin_row].children, WidgetChildren::Unloaded);
-        assert_eq!(nodes[&admin_row.0], Node::Admin("060690203004".into()));
+    #[test]
+    fn an_empty_drawing_says_so_and_offers_nothing_to_pick() {
+        let values = list_values(&[], None);
+        assert_eq!(text(&values, SUMMARY), "Κανένα γεωτεμάχιο στο σχέδιο");
+        assert_eq!(
+            values[PICK],
+            DialogValue::ChoiceOptions { options: vec![NONE.to_string()], selected_index: 0 }
+        );
+        assert_eq!(values[TABLE], DialogValue::Table(Vec::new()));
+        // And the particulars are blank, not those of a parcel long gone.
+        let facts = fact_values(&State::default());
+        assert!(FACTS.iter().all(|(id, _)| text(&facts, id).is_empty()));
+    }
 
-        let mut known = HashMap::new();
-        known.insert(
-            "060690203004".to_string(),
+    #[test]
+    fn the_parcels_are_counted_summed_listed_and_the_picked_one_stays_picked() {
+        let parcels = [parcel("060690203004", 100, 618.7), parcel("060690203005", 200, 381.3)];
+        let values = list_values(&parcels, Some("060690203005"));
+        assert_eq!(text(&values, SUMMARY), "2 γεωτεμάχια · 1.000 τ.μ.");
+        assert_eq!(
+            values[PICK],
+            DialogValue::ChoiceOptions {
+                options: vec!["060690203004".into(), "060690203005".into()],
+                selected_index: 1,
+            }
+        );
+        assert_eq!(
+            values[TABLE],
+            DialogValue::Table(vec![
+                vec!["060690203004".into(), "619 τ.μ.".into()],
+                vec!["060690203005".into(), "381 τ.μ.".into()],
+            ])
+        );
+    }
+
+    #[test]
+    fn the_municipality_shows_as_being_asked_for_until_it_is_known() {
+        let mut state = State {
+            parcels: vec![parcel("060690203004", 100, 618.7)],
+            picked: Some("060690203004".into()),
+            admin: HashMap::new(),
+        };
+        let facts = fact_values(&state);
+        assert_eq!(text(&facts, "ktm_area"), "619 τ.μ.");
+        assert_eq!(text(&facts, "ktm_perimeter"), "40.00 μ.");
+        assert_eq!(text(&facts, "ktm_fetched"), "2026-12-12");
+        assert_eq!(text(&facts, "ktm_municipality"), ASKING);
+
+        state.admin.insert(
+            "060690203004".into(),
             Admin {
                 municipality: "ΔΗΜΟΣ ΑΡΧΑΙΑΣ ΟΛΥΜΠΙΑΣ".into(),
                 unit: String::new(),
                 community: "Δημοτική Κοινότητα Νεμούτας".into(),
             },
         );
-        let (open, _) = rows(&parcels, &known, 2);
-        open.validate().expect("a list the host accepts");
-        let WidgetChildren::Loaded(lines) = &open.rows[&admin_row].children else {
-            panic!("a known municipality is written out")
-        };
-        let labels: Vec<&str> = lines.iter().map(|id| open.rows[id].label.as_str()).collect();
-        assert_eq!(labels, ["ΔΗΜΟΣ ΑΡΧΑΙΑΣ ΟΛΥΜΠΙΑΣ", "Δημοτική Κοινότητα Νεμούτας"]);
-    }
-
-    #[test]
-    fn rows_keep_their_numbers_from_one_reading_to_the_next() {
-        let before = [parcel("060690203005", 200, 1.0)];
-        let after = [parcel("060690203004", 100, 1.0), parcel("060690203005", 200, 1.0)];
-        let (a, _) = rows(&before, &HashMap::new(), 1);
-        let (b, _) = rows(&after, &HashMap::new(), 2);
-        for (id, row) in &a.rows {
-            if id.0 != ROW_SUMMARY {
-                assert_eq!(&b.rows[id], row);
-            }
-        }
+        let facts = fact_values(&state);
+        assert_eq!(text(&facts, "ktm_municipality"), "ΔΗΜΟΣ ΑΡΧΑΙΑΣ ΟΛΥΜΠΙΑΣ");
+        assert_eq!(text(&facts, "ktm_unit"), NONE);
+        assert_eq!(text(&facts, "ktm_community"), "Δημοτική Κοινότητα Νεμούτας");
     }
 
     #[test]

@@ -118,14 +118,6 @@ pub struct Drawn {
     pub rings: Vec<Vec<Point2>>,
 }
 
-impl Drawn {
-    /// A number that stays the parcel's own for as long as its first outline
-    /// lives: what a list keys its row on.
-    pub fn key(&self) -> u64 {
-        self.handles.first().map(|h| h.value()).unwrap_or(0)
-    }
-}
-
 /// The parcels among these entities, in the order of their codes.
 pub fn drawn(entities: &[EntityType]) -> Vec<Drawn> {
     let mut by_code: std::collections::BTreeMap<String, Drawn> = Default::default();
@@ -175,8 +167,7 @@ pub fn drawn(entities: &[EntityType]) -> Vec<Drawn> {
     }
     let mut parcels: Vec<Drawn> = by_code.into_values().collect();
     for parcel in &mut parcels {
-        // Outlines first and in handle order, so the key is the same on
-        // every reading.
+        // Outlines first and in handle order, the same on every reading.
         let outlines = parcel.rings.len();
         parcel.handles[..outlines].sort_by_key(|h| h.value());
     }

@@ -6,12 +6,12 @@
 //! channel the host gives each plugin; the host answers those requests from
 //! its own timer, against the real document.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use ocs_plugin_api::dialog::DialogValue;
 use ocs_plugin_api::host::{EntityType, Handle, HostApi, LayerConfig, PluginRequestSender};
 use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
-use ocs_plugin_api::scene::PanelSurface;
-use ocs_plugin_api::widget::{WidgetPage, WidgetSurface};
 
 pub struct Host {
     sender: Arc<dyn PluginRequestSender>,
@@ -119,29 +119,14 @@ impl Host {
         self.send(PluginRequest::ExecuteCommand(line.to_string()));
     }
 
-    /// Replace the rows of a panel. `Ok` is the revision the host now holds;
-    /// `Err` carries the revision it holds instead, when it said.
-    pub fn publish_rows(&self, panel: &str, surface: WidgetSurface) -> Result<u64, Option<u64>> {
-        match self.send(PluginRequest::PanelSurfacePublish {
-            panel_id: panel.to_string(),
-            surface: PanelSurface::Widgets(surface),
-        }) {
-            Some(PluginResponse::PanelWidgetPublished(Ok(revision))) => Ok(revision.0),
-            Some(PluginResponse::PanelWidgetPublished(Err(reject))) => {
-                Err(reject.current_revision.map(|r| r.0))
-            }
-            _ => Err(None),
-        }
-    }
-
-    /// Add rows under one that was published as not yet loaded.
-    pub fn add_rows(&self, panel: &str, page: WidgetPage) -> Option<u64> {
-        match self.send(PluginRequest::PanelSurfacePage {
-            panel_id: panel.to_string(),
-            page,
-        }) {
-            Some(PluginResponse::PanelSurfacePageResult(Ok(revision))) => Some(revision.0),
-            _ => None,
-        }
+    /// Write values into the controls of a panel.
+    pub fn update_panel(&self, panel: &str, values: HashMap<String, DialogValue>) -> bool {
+        matches!(
+            self.send(PluginRequest::UpdatePanel {
+                panel_id: panel.to_string(),
+                values,
+            }),
+            Some(PluginResponse::PanelUpdated(true))
+        )
     }
 }
