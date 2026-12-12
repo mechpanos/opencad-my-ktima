@@ -114,7 +114,8 @@ impl Host {
         )
     }
 
-    /// Run a line on the drawing's command line.
+    /// Run one of the host's own commands on the drawing's command line. A
+    /// command of this plugin is not known to the host here and is refused.
     pub fn command(&self, line: &str) {
         self.send(PluginRequest::ExecuteCommand(line.to_string()));
     }

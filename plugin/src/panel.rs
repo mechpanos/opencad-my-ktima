@@ -42,6 +42,11 @@ const FACTS: [(&str, &str); 6] = [
     ("ktm_community", "Κοινότητα"),
 ];
 /// Buttons that start a command: control, what it says, the command.
+///
+/// The host runs the command itself. A plugin cannot ask the host to run one
+/// of its own commands from a worker — the host does not know the plugin's
+/// commands while it is serving the plugin — so these are not presses the
+/// panel answers.
 const COMMANDS: [(&str, &str, &str); 4] = [
     ("ktm_by_code", "ΚΑΕΚ…", "KTM_KAEK"),
     ("ktm_by_point", "Σημείο", "KTM_POINT"),
@@ -74,11 +79,13 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
     f(guard.get_or_insert_with(State::default))
 }
 
-fn button(id: &str, label: &str) -> DialogControl {
+/// A button. With a `command`, pressing it has the host run that command,
+/// as if it had been typed; without one, the press is reported here.
+fn button(id: &str, label: &str, command: Option<&str>) -> DialogControl {
     DialogControl::Button {
         id: id.to_string(),
         label: label.to_string(),
-        action: None,
+        action: command.map(str::to_string),
         align_h: None,
         width: None,
     }
@@ -87,7 +94,7 @@ fn button(id: &str, label: &str) -> DialogControl {
 /// The layout of the panel. It never changes; the host keeps what the user
 /// has open and picked for as long as it is told the same thing.
 fn layout() -> PanelDef {
-    let command = |i: usize| button(COMMANDS[i].0, COMMANDS[i].1);
+    let command = |i: usize| button(COMMANDS[i].0, COMMANDS[i].1, Some(COMMANDS[i].2));
     PanelDef::new(PANEL_ID, TITLE)
         .with_width(320.0)
         .with_control(DialogControl::Label {
@@ -116,9 +123,9 @@ fn layout() -> PanelDef {
                 default: String::new(),
             }))
             .chain(std::iter::once(DialogControl::row(vec![
-                button(FOCUS, "Εστίαση"),
-                button(SELECT, "Επιλογή"),
-                button(MAP, "Χάρτης"),
+                button(FOCUS, "Εστίαση", None),
+                button(SELECT, "Επιλογή", None),
+                button(MAP, "Χάρτης", None),
             ])))
             .collect(),
             collapsed: false,
@@ -131,7 +138,7 @@ fn layout() -> PanelDef {
             allow_add: false,
             allow_delete: false,
         })
-        .with_control(DialogControl::row(vec![button(REFRESH, "Ανανέωση"), command(3)]))
+        .with_control(DialogControl::row(vec![button(REFRESH, "Ανανέωση", None), command(3)]))
 }
 
 /// Tell the host about the panel. Safe to repeat.
@@ -295,10 +302,6 @@ fn act(host: &Host, control: &str, action: &str, value: Option<DialogValue>) {
     if action != "click" {
         return;
     }
-    if let Some((_, _, line)) = COMMANDS.iter().find(|(id, _, _)| *id == control) {
-        host.command(line);
-        return;
-    }
     if control == REFRESH {
         refresh(host);
         return;
@@ -327,8 +330,13 @@ fn act(host: &Host, control: &str, action: &str, value: Option<DialogValue>) {
             Some(at) => {
                 let (lat, lon) = wgs84::from_egsa87(at);
                 let url = format!("https://www.google.com/maps?q={lat:.6},{lon:.6}&t=k");
-                if let Err(e) = open(&url) {
-                    host.error(&format!("My Ktima: δεν άνοιξε ο χάρτης ({e}). {url}"));
+                // The address is written out either way: a browser that does
+                // not come up leaves the user with something to paste.
+                match open(&url) {
+                    Ok(()) => host.info(&format!("My Ktima: χάρτης του {} — {url}", parcel.kaek)),
+                    Err(e) => host.error(&format!(
+                        "My Ktima: ο browser δεν άνοιξε ({e}). Η διεύθυνση του χάρτη: {url}"
+                    )),
                 }
             }
             None => host.error(&format!(
@@ -397,18 +405,40 @@ fn area(parcel: &Drawn) -> f64 {
     (2.0 * outer - areas.iter().sum::<f64>()).max(0.0)
 }
 
-/// Hand an address to the system's browser.
-fn open(url: &str) -> std::io::Result<()> {
+/// Hand an address to the system's browser. The error is a phrase for the
+/// user.
+fn open(url: &str) -> Result<(), String> {
+    use std::process::{Command, Stdio};
     let mut command = if cfg!(target_os = "windows") {
-        let mut c = std::process::Command::new("rundll32");
+        let mut c = Command::new("rundll32");
         c.arg("url.dll,FileProtocolHandler");
         c
     } else if cfg!(target_os = "macos") {
-        std::process::Command::new("open")
+        Command::new("open")
     } else {
-        std::process::Command::new("xdg-open")
+        Command::new("xdg-open")
     };
-    command.arg(url).spawn().map(|_| ())
+    // The plugin's own output is a line to the host; the browser gets none
+    // of it.
+    let mut child = command
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    // The opener hands the address on and ends at once; one that fails says
+    // so by how it ends. A browser it started itself may keep it alive, and
+    // that is not a failure.
+    for _ in 0..20 {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => return Err(format!("ο μηχανισμός ανοίγματος απέτυχε: {status}")),
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(())
 }
 
 /// What every button of the panel says, for the help to be checked against.
