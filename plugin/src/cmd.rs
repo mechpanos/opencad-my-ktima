@@ -1,0 +1,424 @@
+//! Command routing.
+//!
+//! | Command | Does |
+//! |---|---|
+//! | `KTM_KAEK [codes]` | draws the parcels with these codes; asks when none is given |
+//! | `KTM_POINT [x,y]` | draws the parcel under a point |
+//! | `KTM_WINDOW [x,y x,y]` | draws every parcel touching a window |
+//! | `KTM_SET [key value]` | changes a setting; opens the settings dialog when bare |
+//! | `KTM_INFO` | lists the commands and the current settings |
+
+use ocs_plugin_api::dialog::{DialogControl, DialogDef, DialogResponse, DialogValue};
+use ocs_plugin_api::host::HostApi;
+
+use ktima_engine::{kaek, service};
+
+use crate::pick::{Kind, Picker};
+use crate::state::{self, Settings};
+use crate::work::{self, Job};
+
+/// Route a command. False for anything that is not ours.
+pub fn dispatch(host: &mut dyn HostApi, cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    let (name, tail) = match trimmed.find(char::is_whitespace) {
+        Some(i) => (&trimmed[..i], trimmed[i..].trim()),
+        None => (trimmed, ""),
+    };
+    let name = name.trim_start_matches(['_', '.']).to_ascii_uppercase();
+    if !name.starts_with("KTM_") {
+        return false;
+    }
+    match name.as_str() {
+        "KTM_KAEK" => by_code(host, tail),
+        // Coordinates typed after the name answer the prompts outright, so the
+        // command needs no click — which is also how a script drives it.
+        "KTM_POINT" => match typed_points(tail).as_deref() {
+            Some([]) => pick(host, Kind::Point),
+            Some([p]) => start(host, Job::Point(*p)),
+            _ => host.push_error("My Ktima: χρήση: KTM_POINT [x,y]."),
+        },
+        "KTM_WINDOW" => match typed_points(tail).as_deref() {
+            Some([]) => pick(host, Kind::Window),
+            Some([a, b]) => start(host, Job::Window(*a, *b)),
+            _ => host.push_error("My Ktima: χρήση: KTM_WINDOW [x,y x,y]."),
+        },
+        "KTM_SET" => set(host, tail),
+        "KTM_INFO" => info(host),
+        other => host.push_error(&format!(
+            "Άγνωστη εντολή My Ktima: {other}. Δείτε τις διαθέσιμες με KTM_INFO."
+        )),
+    }
+    true
+}
+
+fn by_code(host: &mut dyn HostApi, tail: &str) {
+    let typed = if tail.is_empty() {
+        let dialog = DialogDef::new("Γεωτεμάχιο με ΚΑΕΚ")
+            .with_control(DialogControl::InfoText {
+                text: "Ένας ή περισσότεροι ΚΑΕΚ, χωρισμένοι με κόμμα.".to_string(),
+                align_h: None,
+            })
+            .with_control(DialogControl::Text {
+                id: "kaek".to_string(),
+                label: "ΚΑΕΚ".to_string(),
+                default: String::new(),
+            })
+            .submit_label("Σχεδίαση")
+            .cancel_label("Άκυρο");
+        match host.show_dialog(dialog) {
+            DialogResponse::Submitted(values) => match values.get("kaek") {
+                Some(DialogValue::Text(text)) => text.clone(),
+                _ => String::new(),
+            },
+            DialogResponse::Cancelled => return,
+        }
+    } else {
+        tail.to_string()
+    };
+
+    let (codes, refused) = parse_codes(&typed);
+    for text in &refused {
+        host.push_error(&format!(
+            "My Ktima: το «{text}» δεν είναι ΚΑΕΚ γεωτεμαχίου (12 ψηφία, ή 5 ψηφία + ΕΚ + 5 ψηφία)."
+        ));
+    }
+    if codes.is_empty() {
+        if refused.is_empty() {
+            host.push_error("My Ktima: δεν δόθηκε ΚΑΕΚ.");
+        }
+        return;
+    }
+    start(host, Job::Codes(codes));
+}
+
+/// Split what was typed into parcel codes and the pieces that are not codes.
+///
+/// Commas, semicolons and line breaks always separate codes. Spaces are
+/// ambiguous — `06 069 02 03 004` is one code and `060690203004 060690203005`
+/// is two — so a piece is first read whole and only split at its spaces when
+/// that fails.
+fn parse_codes(typed: &str) -> (Vec<String>, Vec<String>) {
+    let mut codes: Vec<String> = Vec::new();
+    let mut refused = Vec::new();
+    let mut keep = |code: String| {
+        if !codes.contains(&code) {
+            codes.push(code);
+        }
+    };
+    for piece in typed.split([',', ';', '\n']).map(str::trim) {
+        if piece.is_empty() {
+            continue;
+        }
+        if let Some(code) = kaek::normalize(piece) {
+            // A run of digits longer than one code is several codes typed
+            // with spaces, not one property code — unless it had no spaces.
+            let words: Vec<&str> = piece.split_whitespace().collect();
+            let each: Vec<Option<String>> = words.iter().map(|w| kaek::normalize(w)).collect();
+            if words.len() > 1 && each.iter().all(Option::is_some) {
+                each.into_iter().flatten().for_each(&mut keep);
+            } else {
+                keep(code);
+            }
+            continue;
+        }
+        for word in piece.split_whitespace() {
+            match kaek::normalize(word) {
+                Some(code) => keep(code),
+                None => refused.push(word.to_string()),
+            }
+        }
+    }
+    (codes, refused)
+}
+
+/// The points typed after a command name, each as `x,y` (a third ordinate is
+/// accepted and ignored). `None` when something there is not a point.
+fn typed_points(tail: &str) -> Option<Vec<[f64; 2]>> {
+    tail.split_whitespace()
+        .map(|word| {
+            let mut parts = word.split(',').map(|n| n.parse::<f64>().ok());
+            let (x, y) = (parts.next()??, parts.next()??);
+            let rest: Vec<_> = parts.collect();
+            (rest.len() <= 1 && rest.iter().all(Option::is_some) && x.is_finite() && y.is_finite())
+                .then_some([x, y])
+        })
+        .collect()
+}
+
+fn pick(host: &mut dyn HostApi, kind: Kind) {
+    match host.plugin_request_sender() {
+        Some(sender) => host.start_interactive(Box::new(Picker::new(kind, sender))),
+        None => no_channel(host),
+    }
+}
+
+fn start(host: &mut dyn HostApi, job: Job) {
+    match host.plugin_request_sender() {
+        Some(sender) => work::spawn(sender, job, work::From::Dispatch),
+        None => no_channel(host),
+    }
+}
+
+fn no_channel(host: &mut dyn HostApi) {
+    host.push_error("My Ktima: αυτή η έκδοση του προγράμματος δεν δίνει στο πρόσθετο δίαυλο για εργασία στο παρασκήνιο.");
+}
+
+fn set(host: &mut dyn HostApi, tail: &str) {
+    let mut settings = state::settings().clone();
+    if tail.is_empty() {
+        match settings_dialog(host, &settings) {
+            Some(edited) => settings = edited,
+            None => return,
+        }
+    } else {
+        let (key, value) = match tail.find(char::is_whitespace) {
+            Some(i) => (&tail[..i], tail[i..].trim()),
+            None => (tail, ""),
+        };
+        if let Err(problem) = apply(&mut settings, &key.to_uppercase(), value) {
+            host.push_error(&format!("My Ktima: {problem}"));
+            return;
+        }
+    }
+    *state::settings() = settings.clone();
+    if let Err(e) = state::save(&settings) {
+        host.push_error(&format!(
+            "My Ktima: οι ρυθμίσεις ισχύουν για αυτή τη συνεδρία αλλά δεν αποθηκεύτηκαν ({e})."
+        ));
+    }
+    host.push_info(&describe(&settings));
+}
+
+/// Change one setting from the command line.
+fn apply(settings: &mut Settings, key: &str, value: &str) -> Result<(), String> {
+    let upper = value.to_uppercase();
+    match key {
+        "LAYER" | "ΕΠΙΠΕΔΟ" if !value.is_empty() => settings.layer = value.to_string(),
+        "TEXT" | "ΚΕΙΜΕΝΟ" => {
+            settings.text_height = match upper.as_str() {
+                "AUTO" | "ΑΥΤΟΜΑΤΟ" => 0.0,
+                _ => value
+                    .replace(',', ".")
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|h| h.is_finite() && *h >= 0.0)
+                    .ok_or("το ύψος κειμένου είναι θετικός αριθμός ή AUTO.")?,
+            }
+        }
+        "LABEL" | "ΕΤΙΚΕΤΑ" => {
+            settings.label = match upper.as_str() {
+                "ON" | "ΝΑΙ" | "1" => true,
+                "OFF" | "ΟΧΙ" | "0" => false,
+                _ => return Err("η ετικέτα είναι ON ή OFF.".into()),
+            }
+        }
+        "MAX" => {
+            settings.max_parcels = value
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (1..=20_000).contains(n))
+                .ok_or("το όριο είναι ακέραιος από 1 έως 20000.")?
+        }
+        // The command line upper-cases what is typed, which a web address
+        // does not survive — a new address is entered in the dialog. Going
+        // back to the built-in one is safe to type.
+        "URL" if upper == "DEFAULT" => settings.endpoint = service::DEFAULT_ENDPOINT.to_string(),
+        "URL" => {
+            return Err(
+                "η διεύθυνση της υπηρεσίας αλλάζει από το παράθυρο ρυθμίσεων (KTM_SET χωρίς ορίσματα)· \
+                 KTM_SET URL DEFAULT επαναφέρει την αρχική."
+                    .into(),
+            )
+        }
+        _ => return Err("χρήση: KTM_SET <LAYER|TEXT|LABEL|MAX|URL> <τιμή>.".into()),
+    }
+    Ok(())
+}
+
+fn settings_dialog(host: &mut dyn HostApi, current: &Settings) -> Option<Settings> {
+    let dialog = DialogDef::new("Ρυθμίσεις My Ktima")
+        .with_control(DialogControl::Text {
+            id: "layer".to_string(),
+            label: "Επίπεδο γεωτεμαχίων".to_string(),
+            default: current.layer.clone(),
+        })
+        .with_control(DialogControl::Checkbox {
+            id: "label".to_string(),
+            label: "Γραφή του ΚΑΕΚ μέσα στο γεωτεμάχιο".to_string(),
+            default: current.label,
+        })
+        .with_control(DialogControl::Number {
+            id: "text".to_string(),
+            label: "Ύψος κειμένου (0 = ανάλογα με το γεωτεμάχιο)".to_string(),
+            default: current.text_height,
+            min: Some(0.0),
+            max: None,
+            step: Some(0.5),
+        })
+        .with_control(DialogControl::Number {
+            id: "max".to_string(),
+            label: "Μέγιστο πλήθος γεωτεμαχίων ανά παράθυρο".to_string(),
+            default: current.max_parcels as f64,
+            min: Some(1.0),
+            max: Some(20_000.0),
+            step: Some(100.0),
+        })
+        .with_control(DialogControl::Text {
+            id: "url".to_string(),
+            label: "Διεύθυνση υπηρεσίας γεωτεμαχίων".to_string(),
+            default: current.endpoint.clone(),
+        })
+        .submit_label("Αποθήκευση")
+        .cancel_label("Άκυρο");
+    let DialogResponse::Submitted(values) = host.show_dialog(dialog) else {
+        return None;
+    };
+
+    let mut edited = current.clone();
+    if let Some(DialogValue::Text(layer)) = values.get("layer") {
+        if !layer.trim().is_empty() {
+            edited.layer = layer.trim().to_string();
+        }
+    }
+    if let Some(DialogValue::Bool(label)) = values.get("label") {
+        edited.label = *label;
+    }
+    if let Some(DialogValue::Number(h)) = values.get("text") {
+        if h.is_finite() && *h >= 0.0 {
+            edited.text_height = *h;
+        }
+    }
+    if let Some(DialogValue::Number(n)) = values.get("max") {
+        if n.is_finite() && *n >= 1.0 {
+            edited.max_parcels = (n.round() as usize).min(20_000);
+        }
+    }
+    if let Some(DialogValue::Text(url)) = values.get("url") {
+        let url = url.trim();
+        if url.is_empty() {
+            edited.endpoint = service::DEFAULT_ENDPOINT.to_string();
+        } else if url.starts_with("https://") {
+            edited.endpoint = url.to_string();
+        } else {
+            host.push_error("My Ktima: η διεύθυνση της υπηρεσίας πρέπει να αρχίζει με https:// — έμεινε η προηγούμενη.");
+        }
+    }
+    Some(edited)
+}
+
+fn describe(s: &Settings) -> String {
+    let text = if s.text_height > 0.0 {
+        format!("{}", s.text_height)
+    } else {
+        "αυτόματο".to_string()
+    };
+    let endpoint = if s.endpoint == service::DEFAULT_ENDPOINT {
+        "προεπιλεγμένη".to_string()
+    } else {
+        s.endpoint.clone()
+    };
+    format!(
+        "My Ktima: επίπεδο «{}», ετικέτα ΚΑΕΚ {}, ύψος κειμένου {text}, όριο παραθύρου {} γεωτεμάχια, υπηρεσία {endpoint}.",
+        s.layer,
+        if s.label { "ναι" } else { "όχι" },
+        s.max_parcels
+    )
+}
+
+fn info(host: &mut dyn HostApi) {
+    host.push_info(
+        "My Ktima — εντολές: KTM_KAEK [ΚΑΕΚ…] · KTM_POINT (σημείο μέσα στο γεωτεμάχιο) · \
+         KTM_WINDOW (δύο γωνίες) · KTM_SET [LAYER|TEXT|LABEL|MAX|URL τιμή].",
+    );
+    let settings = state::settings().clone();
+    host.push_info(&describe(&settings));
+    host.push_info(
+        "Τα περιγράμματα και τα εμβαδά προέρχονται από τη δημόσια υπηρεσία θέασης του Κτηματολογίου, \
+         είναι ενδεικτικά και δεν υποκαθιστούν τοπογραφική αποτύπωση ή επίσημο απόσπασμα.",
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_code_typed_in_groups_is_one_code() {
+        let (codes, refused) = parse_codes("06 069 02 03 004");
+        assert_eq!(codes, ["060690203004"]);
+        assert!(refused.is_empty());
+    }
+
+    #[test]
+    fn codes_separate_at_commas_or_at_spaces() {
+        let expected = ["060690203004", "060690203005"];
+        assert_eq!(parse_codes("060690203004, 060690203005").0, expected);
+        assert_eq!(parse_codes("060690203004 060690203005").0, expected);
+        assert_eq!(parse_codes("060690203004;060690203005\n").0, expected);
+    }
+
+    #[test]
+    fn a_property_code_is_its_parcel_not_several_codes() {
+        assert_eq!(parse_codes("060690203004/0/12").0, ["060690203004"]);
+        assert_eq!(parse_codes("060690203004 / 0 / 12").0, ["060690203004"]);
+    }
+
+    #[test]
+    fn a_repeated_code_is_asked_for_once() {
+        assert_eq!(parse_codes("060690203004, 06 069 02 03 004").0, ["060690203004"]);
+    }
+
+    #[test]
+    fn what_is_not_a_code_is_named_and_the_rest_kept() {
+        let (codes, refused) = parse_codes("060690203004 ΑΓΡΟΣ 06069ek00012");
+        assert_eq!(codes, ["060690203004", "06069ΕΚ00012"]);
+        assert_eq!(refused, ["ΑΓΡΟΣ"]);
+    }
+
+    #[test]
+    fn points_typed_after_a_command_are_read_as_points() {
+        assert_eq!(typed_points(""), Some(vec![]));
+        assert_eq!(typed_points("287000,4216000"), Some(vec![[287000.0, 4216000.0]]));
+        assert_eq!(
+            typed_points("1.5,2 3,4,0"),
+            Some(vec![[1.5, 2.0], [3.0, 4.0]])
+        );
+        for bad in ["287000", "a,b", "1,2,3,4", "1,", "1,2 ΕΔΩ"] {
+            assert_eq!(typed_points(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn settings_change_from_the_command_line() {
+        let mut s = Settings::default();
+        apply(&mut s, "LAYER", "ΑΝΑΡΤΗΣΗ - ΟΡΙΣΤΙΚΗ").unwrap();
+        apply(&mut s, "TEXT", "2,5").unwrap();
+        apply(&mut s, "LABEL", "OFF").unwrap();
+        apply(&mut s, "MAX", "300").unwrap();
+        assert_eq!(s.layer, "ΑΝΑΡΤΗΣΗ - ΟΡΙΣΤΙΚΗ");
+        assert_eq!(s.text_height, 2.5);
+        assert!(!s.label);
+        assert_eq!(s.max_parcels, 300);
+        apply(&mut s, "TEXT", "AUTO").unwrap();
+        assert_eq!(s.text_height, 0.0);
+    }
+
+    #[test]
+    fn a_bad_setting_changes_nothing() {
+        let mut s = Settings::default();
+        for (key, value) in [("TEXT", "-1"), ("LABEL", "ΙΣΩΣ"), ("MAX", "0"), ("LAYER", ""), ("URL", "HTTPS://X"), ("ΚΑΤΙ", "1")] {
+            assert!(apply(&mut s, key, value).is_err(), "{key} {value}");
+        }
+        assert_eq!(s, Settings::default());
+    }
+
+    #[test]
+    fn the_service_address_can_be_reset_by_typing() {
+        let mut s = Settings {
+            endpoint: "https://example.test/q".into(),
+            ..Settings::default()
+        };
+        apply(&mut s, "URL", "default").unwrap();
+        assert_eq!(s.endpoint, service::DEFAULT_ENDPOINT);
+    }
+}

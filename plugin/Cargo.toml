@@ -1,0 +1,22 @@
+[package]
+name = "ocs-ktimagr"
+description = "My Ktima — Greek cadastre parcels for Open CAD Studio."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The host loads the add-on as a C-ABI dynamic library at runtime.
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+ktima-engine = { path = "../engine" }
+
+# The plugin contract, with the runtime `host` surface. This points at a local
+# Open CAD Studio checkout beside this repo, so the library is built against
+# exactly the host it will be loaded into. A published release would name the
+# git repository instead.
+ocs_plugin_api = { path = "../../OpenCADStudio/crates/ocs_plugin_api", features = ["host"] }
+
+# The same HTTP client the host uses, with the system's certificate store.
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }

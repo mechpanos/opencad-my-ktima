@@ -1,0 +1,9 @@
+[package]
+name = "ktima-engine"
+description = "Greek cadastre lookups: KAEK handling, feature-service queries and parcel geometry. No CAD, no network."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json = "1"
