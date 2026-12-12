@@ -1,9 +1,9 @@
-# Builds the plugin against one release of Open CAD Studio and packages it
-# for that release, per platform.
+# Builds the plugin against one release of Open CAD Studio and publishes it
+# as a GitHub Release that the editor's Plugin Manager can install from.
 #
 # A plugin is accepted only by the host it was built for: the host checks
 # the plugin interface version and the drawing codec. So every release of
-# the editor needs a build of its own, named after it.
+# the editor needs a release of the plugin of its own, named after it.
 name: Package
 
 on:
@@ -13,19 +13,31 @@ on:
         description: "Open CAD Studio release to build for (a tag of HakanSeven12/OpenCADStudio)"
         required: true
         default: "v2026.49"
+      publish:
+        description: "Publish the build as a GitHub Release"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
 
 jobs:
-  package:
+  build:
     strategy:
       fail-fast: false
       matrix:
         include:
+          # The asset names are what the Plugin Manager looks for: it takes
+          # the file ending in its own platform and library extension.
           - os: windows-latest
-            platform: windows-x86_64
             library: ocs_myktima.dll
+            asset: opencad.myktima-windows-x86_64.dll
           - os: ubuntu-latest
-            platform: linux-x86_64
             library: libocs_myktima.so
+            asset: opencad.myktima-linux-x86_64.so
+          - os: macos-latest
+            library: libocs_myktima.dylib
+            asset: opencad.myktima-macos-aarch64.dylib
     runs-on: ${{ matrix.os }}
     steps:
       # The plugin names the interface crate by a path beside its own folder.
@@ -46,7 +58,9 @@ jobs:
         run: |
           api=$(grep -m1 -oE 'pub const API_VERSION: u32 = [0-9]+' OpenCADStudio/crates/ocs_plugin_api/src/manifest.rs | grep -oE '[0-9]+$')
           echo "host interface version: $api"
-          sed -i -E "s/^api_version = [0-9]+/api_version = $api/" my-ktima/plugin.toml
+          # `sed -i` differs between GNU and BSD; write through a copy.
+          sed -E "s/^api_version = [0-9]+/api_version = $api/" my-ktima/plugin.toml > plugin.toml.new
+          mv plugin.toml.new my-ktima/plugin.toml
           grep -n api_version my-ktima/plugin.toml
 
       - name: Test
@@ -57,16 +71,50 @@ jobs:
         working-directory: my-ktima
         run: cargo build --release -p ocs-myktima
 
-      - name: Package
+      - name: Stage
         shell: bash
         run: |
-          mkdir -p package/opencad.myktima
-          cp my-ktima/plugin.toml package/opencad.myktima/
-          cp "my-ktima/target/release/${{ matrix.library }}" package/opencad.myktima/
-          cp my-ktima/LICENSE my-ktima/README.md package/opencad.myktima/
-          ls -la package/opencad.myktima
+          mkdir -p staged
+          cp "my-ktima/target/release/${{ matrix.library }}" "staged/${{ matrix.asset }}"
+          cp my-ktima/plugin.toml staged/plugin.toml
+          ls -la staged
 
       - uses: actions/upload-artifact@v4
         with:
-          name: my-ktima-${{ inputs.ocs_ref }}-${{ matrix.platform }}
-          path: package
+          name: ${{ matrix.asset }}
+          path: staged
+
+  release:
+    needs: build
+    # A platform that failed to build is left out; the others are published.
+    if: ${{ always() && inputs.publish }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OCS_REF: ${{ inputs.ocs_ref }}
+        run: |
+          version=$(grep -m1 -oE '^version = "[^"]+"' plugin.toml | cut -d'"' -f2)
+          tag="v${version}-ocs${OCS_REF#v}"
+          mkdir assets
+          cp artifacts/*/opencad.myktima-* assets/
+          # Every platform staged the same manifest; one copy is published.
+          cp "$(ls artifacts/*/plugin.toml | head -1)" assets/plugin.toml
+          ls -la assets
+          test -n "$(ls assets/opencad.myktima-* 2>/dev/null)"
+          cat > notes.md <<NOTES
+          My Ktima ${version} για το **Open CAD Studio ${OCS_REF#v}**.
+
+          Η έκδοση αυτή φορτώνει μόνο στο Open CAD Studio ${OCS_REF#v}. Για άλλη έκδοση του προγράμματος διαλέξτε την αντίστοιχη έκδοση του προσθέτου.
+
+          Εγκατάσταση: Plugin Manager (Διαχείριση προσθέτων) → Add from GitHub (Προσθήκη από το GitHub) → \`${GITHUB_REPOSITORY}\`. Αναλυτικά στο README.
+          NOTES
+          sed -i 's/^          //' notes.md
+          gh release delete "$tag" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$tag" assets/* --title "My Ktima ${version} — Open CAD Studio ${OCS_REF#v}" --notes-file notes.md

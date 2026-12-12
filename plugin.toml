@@ -5,7 +5,7 @@ version = "0.1.0"
 description = "Γεωτεμάχια του Κτηματολογίου στο σχέδιο: αναζήτηση με ΚΑΕΚ, με σημείο ή με παράθυρο, σε ΕΓΣΑ87. Βασισμένο στο My Ktima του Χρήστου Γεωργακόπουλου, προσφορά στα μέλη του ΤΕΕ Ηλείας."
 author = "Panos — βασισμένο στο My Ktima του Χρήστου Γεωργακόπουλου (ΤΕΕ Ηλείας)"
 license = "GPL-3.0-only"
-repository = ""
+repository = "mechpanos/opencad-my-ktima"
 
 [opencad]
 # Keep in sync with the host's `ocs_plugin_api::API_VERSION` the library was
