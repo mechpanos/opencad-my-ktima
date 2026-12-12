@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use ocs_plugin_api::dialog::DialogValue;
+use ocs_plugin_api::dialog::{DialogDef, DialogResponse, DialogValue};
 use ocs_plugin_api::host::acadrust::types::Color;
 use ocs_plugin_api::host::{EntityType, Handle, HostApi, LayerConfig, PluginRequestSender};
 use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
@@ -129,6 +129,14 @@ impl Host {
     /// command of this plugin is not known to the host here and is refused.
     pub fn command(&self, line: &str) {
         self.send(PluginRequest::ExecuteCommand(line.to_string()));
+    }
+
+    /// Show a window and wait for the user to answer it.
+    pub fn show_dialog(&self, dialog: DialogDef) -> DialogResponse {
+        match self.send(PluginRequest::ShowDialog(dialog)) {
+            Some(PluginResponse::DialogResult(response)) => response,
+            _ => DialogResponse::Cancelled,
+        }
     }
 
     /// Write values into the controls of a panel.

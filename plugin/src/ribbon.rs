@@ -36,8 +36,11 @@ impl CadModule for KtimaModule {
                     ],
                 },
                 RibbonGroup {
-                    title: "Ζώνες",
-                    tools: vec![RibbonItem::LargeTool(tool("KTM_ZONES", "Έλεγχος ζωνών", "◈"))],
+                    title: "Έλεγχοι",
+                    tools: vec![
+                        RibbonItem::LargeTool(tool("KTM_ZONES", "Έλεγχος ζωνών", "◈")),
+                        RibbonItem::LargeTool(tool("KTM_PLAN", "Πολεοδομικά", "§")),
+                    ],
                 },
                 RibbonGroup {
                     title: "Ρυθμίσεις",

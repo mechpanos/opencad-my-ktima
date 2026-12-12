@@ -55,6 +55,15 @@ pub fn spawn_zones(sender: Box<dyn PluginRequestSender>, codes: Option<Vec<Strin
     });
 }
 
+/// Look up a parcel's planning rules on a thread of its own and show them.
+/// `code` of `None` is the drawing's only parcel.
+pub fn spawn_plan(sender: Box<dyn PluginRequestSender>, code: Option<String>) {
+    std::thread::spawn(move || {
+        let host = Host::new(sender);
+        crate::plan::run(&host, code, &crate::http::get);
+    });
+}
+
 /// What a lookup found, before anything is drawn.
 struct Found {
     parcels: Vec<Parcel>,

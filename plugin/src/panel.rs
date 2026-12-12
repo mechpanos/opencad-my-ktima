@@ -63,6 +63,7 @@ const FOCUS: &str = "ktm_focus";
 const SELECT: &str = "ktm_select";
 const MAP: &str = "ktm_map";
 const ZONES: &str = "ktm_zones";
+const PLAN: &str = "ktm_plan";
 const REFRESH: &str = "ktm_refresh";
 
 /// What the pick-list and the table say when the drawing has no parcels.
@@ -145,7 +146,10 @@ fn layout() -> PanelDef {
                     button(SELECT, "Επιλογή", None),
                     button(MAP, "Χάρτης", None),
                 ]),
-                DialogControl::row(vec![button(ZONES, "Έλεγχος ζωνών", None)]),
+                DialogControl::row(vec![
+                    button(ZONES, "Έλεγχος ζωνών", None),
+                    button(PLAN, "Πολεοδομικά", None),
+                ]),
             ])
             .collect(),
             collapsed: false,
@@ -354,6 +358,7 @@ fn act(host: &Host, control: &str, action: &str, value: Option<DialogValue>) {
     };
     match control {
         ZONES => crate::overlay::run(host, Some(vec![parcel.kaek]), &crate::http::get),
+        PLAN => crate::plan::run(host, Some(parcel.kaek), &crate::http::get),
         SELECT => {
             host.select(parcel.handles);
         }
@@ -455,7 +460,7 @@ fn area(parcel: &Drawn) -> f64 {
 
 /// Hand an address to the system's browser. The error is a phrase for the
 /// user.
-fn open(url: &str) -> Result<(), String> {
+pub fn open(url: &str) -> Result<(), String> {
     use std::process::{Command, Stdio};
     let mut command = if cfg!(target_os = "windows") {
         let mut c = Command::new("rundll32");
@@ -536,7 +541,7 @@ mod tests {
         // The host keeps the user's place in a panel only while the panel
         // it is told about does not change.
         assert_eq!(layout(), layout());
-        assert_eq!(button_labels().len(), 9);
+        assert_eq!(button_labels().len(), 10);
     }
 
     #[test]

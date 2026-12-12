@@ -16,6 +16,7 @@ mod http;
 mod overlay;
 mod panel;
 mod pick;
+mod plan;
 mod ribbon;
 mod state;
 mod work;

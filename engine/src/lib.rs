@@ -10,6 +10,7 @@
 pub mod admin;
 pub mod geom;
 pub mod kaek;
+pub mod planning;
 pub mod service;
 pub mod wgs84;
 pub mod zones;

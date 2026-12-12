@@ -66,3 +66,29 @@ fn a_saved_forest_answer_reads_as_polygons_with_categories() {
     identities.dedup();
     assert_eq!(identities.len(), found.len());
 }
+
+/// The town-plan layers at 274900, 4172000 — the middle of Pyrgos — asked on
+/// 2026-12-12.
+const PLANNING: &str = include_str!("fixtures/planning_274900_4172000.json");
+
+#[test]
+fn a_saved_planning_answer_reads_as_rules_with_their_decisions() {
+    use ktima_engine::planning::{self, Source};
+    let hits = planning::parse(Source::TownPlans, PLANNING).expect("an identify answer");
+    let value = |layer: &str, key: &str| {
+        hits.iter()
+            .filter(|h| h.layer == layer)
+            .flat_map(|h| &h.values)
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    };
+    assert_eq!(value("Συντελεστής Δόμησης", "Τιμή Σ.Δ"), Some("2"));
+    assert_eq!(value("Πολύγωνα Όρων Δόμησης Κάλυψη", "Συντελεστής Κάλυψης Οικοπέδου (%)"), Some("40"));
+    assert_eq!(value("Οικοδομικά Τετράγωνα", "Αρίθμηση ΟΤ"), Some("144"));
+    // Nothing of the service's bookkeeping is passed on as a rule.
+    assert!(hits.iter().flat_map(|h| &h.values).all(|(k, v)| !k.is_ascii() && !v.starts_with("http")));
+
+    let decisions = planning::decisions(&hits);
+    assert_eq!(decisions[0].issue, "572Δ/2006");
+    assert!(decisions.iter().all(|d| d.url.starts_with("https://sdigmap.tee.gov.gr/FEK/")));
+}
