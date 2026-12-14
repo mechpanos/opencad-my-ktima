@@ -5,6 +5,8 @@
 # the plugin interface version and the drawing codec. So every release of
 # the editor needs a release of the plugin of its own, named after it.
 name: Package
+# `Follow host releases` finds the runs of a release by this name.
+run-name: Package for ${{ inputs.ocs_ref }}
 
 on:
   workflow_dispatch:

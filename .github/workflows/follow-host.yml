@@ -1,0 +1,51 @@
+# Watches for a new release of Open CAD Studio and has the plugin packaged
+# for it, so that the Plugin Manager always finds a build that matches the
+# editor a user has just downloaded.
+#
+# It only starts the `Package` workflow; the building and publishing are
+# there. A release is asked for once: if its build fails (the plugin
+# interface may have changed), it is not asked for again every few hours.
+# Fix the plugin and start `Package` by hand for that release.
+name: Follow host releases
+
+on:
+  schedule:
+    # The editor is released on Sunday evenings (UTC); this looks four
+    # times a day so that a release on any other day is picked up too.
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  follow:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Package for the newest host release, once
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HOST: HakanSeven12/OpenCADStudio
+        run: |
+          ref=$(gh api "repos/$HOST/releases/latest" --jq .tag_name)
+          test -n "$ref"
+          echo "newest host release: $ref"
+
+          # Published already? Release tags end in `-ocs<host version>`.
+          if gh release list -R "$GITHUB_REPOSITORY" --limit 200 --json tagName --jq '.[].tagName' \
+              | grep -qxE ".*-ocs${ref#v}"; then
+            echo "already published for $ref"
+            exit 0
+          fi
+
+          # Asked for already? `Package` names its runs after the release.
+          if gh run list -R "$GITHUB_REPOSITORY" --workflow package.yml --limit 200 --json displayTitle --jq '.[].displayTitle' \
+              | grep -qxF "Package for $ref"; then
+            echo "a build for $ref was already started; not starting another"
+            exit 0
+          fi
+
+          gh workflow run package.yml -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f ocs_ref="$ref" -f publish=true
+          echo "started Package for $ref"
