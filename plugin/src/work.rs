@@ -128,6 +128,14 @@ fn run(host: &Host, job: Job, settings: &Settings, get: &dyn Fn(&str) -> Result<
         }
     }
 
+    // A lookup of one parcel — by its code, or under a point — says which
+    // parcel the user is on now, whether it was drawn just now or before.
+    if let [only] = found.parcels.as_slice() {
+        if !only.kaek.is_empty() {
+            crate::panel::move_to(&only.kaek);
+        }
+    }
+
     // A lookup that failed outright has nothing to summarise.
     if found.error.is_none() || !placed.is_empty() || skipped > 0 {
         host.info(&summary(&placed, skipped, &settings.layer));

@@ -17,7 +17,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use ocs_plugin_api::dialog::{DialogControl, DialogValue, PanelDef};
-use ocs_plugin_api::host::{HostApi, HostNotification};
+use ocs_plugin_api::host::{Handle, HostApi, HostNotification};
 
 use ktima_engine::admin::{self, Admin};
 use ktima_engine::zones::Theme;
@@ -102,6 +102,10 @@ struct State {
     /// pick-list is on.
     plan: Option<Found>,
     document: usize,
+    /// The fills of the forest map, each with the parcel it lies in.
+    fills: HashMap<Handle, String>,
+    /// A parcel the list is to move to once it is read from the drawing.
+    wanted: Option<String>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -243,6 +247,77 @@ pub fn schedule() {
     });
 }
 
+/// Read the drawing's selection — soon, and once — and move the list to the
+/// parcel selected there.
+fn schedule_selection() {
+    static PENDING: AtomicBool = AtomicBool::new(false);
+    if PENDING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| {
+        // A window drawn over many entities is told of in a burst.
+        std::thread::sleep(Duration::from_millis(120));
+        PENDING.store(false, Ordering::SeqCst);
+        let Some(host) = host::remembered() else {
+            return;
+        };
+        let Some(handles) = host.selection() else {
+            return;
+        };
+        if follow(&handles).1 {
+            let values = with_state(|state| {
+                let mut values = list_values(&state.parcels, state.picked.as_deref());
+                values.extend(fact_values(state));
+                values
+            });
+            host.update_panel(PANEL_ID, values);
+            ask_admin(&host);
+        }
+    });
+}
+
+/// The parcels these entities belong to — an outline, the code written
+/// inside, or the colour of the forest map inside it counts — each once, in
+/// the order they were selected.
+fn parcels_of(parcels: &[Drawn], fills: &HashMap<Handle, String>, handles: &[Handle]) -> Vec<String> {
+    let mut codes: Vec<String> = Vec::new();
+    for handle in handles {
+        let code = parcels
+            .iter()
+            .find(|p| p.handles.contains(handle))
+            .map(|p| &p.kaek)
+            .or_else(|| fills.get(handle).filter(|code| parcels.iter().any(|p| &p.kaek == *code)));
+        if let Some(code) = code {
+            if !codes.contains(code) {
+                codes.push(code.clone());
+            }
+        }
+    }
+    codes
+}
+
+/// Have the list move to this parcel the next time the drawing is read.
+pub fn move_to(code: &str) {
+    with_state(|state| state.wanted = Some(code.to_string()));
+}
+
+/// Take note of what is selected in the drawing: the list moves to the
+/// parcel selected last. Returns the parcels selected, and whether the list
+/// moved. A selection with no parcel in it leaves the list where it was.
+pub fn follow(handles: &[Handle]) -> (Vec<String>, bool) {
+    with_state(|state| {
+        let codes = parcels_of(&state.parcels, &state.fills, handles);
+        let moved = match codes.last() {
+            Some(last) if state.picked.as_ref() != Some(last) => {
+                state.picked = Some(last.clone());
+                true
+            }
+            _ => false,
+        };
+        (codes, moved)
+    })
+}
+
 /// What the host tells the plugin, as far as the panel cares.
 pub fn on_notification(notification: HostNotification) {
     match notification {
@@ -273,6 +348,10 @@ pub fn on_notification(notification: HostNotification) {
         HostNotification::DocumentOpened { .. } | HostNotification::DocumentTabClosed { .. } => {
             schedule()
         }
+        // Whichever way the host says it, the selection is read afresh.
+        HostNotification::SelectionChanged { .. }
+        | HostNotification::SelectionChangedV4 { .. }
+        | HostNotification::SelectionChangedDigest { .. } => schedule_selection(),
         _ => {}
     }
 }
@@ -282,14 +361,16 @@ fn refresh(host: &Host) {
     let entities = host.tagged_entities(draw::XDATA_APP).unwrap_or_default();
     let parcels = draw::drawn(&entities);
     let zones = draw::drawn_zones(&entities);
+    let fills = draw::fill_owners(&entities);
     let values = with_state(|state| {
         state.zones = zones;
-        // Stay on the parcel the user was on, if it is still there.
-        let still = state
-            .picked
-            .as_ref()
-            .filter(|code| parcels.iter().any(|p| &p.kaek == *code))
-            .cloned();
+        state.fills = fills;
+        // Move to the parcel just looked up; failing that, stay on the one
+        // the user was on, if it is still there.
+        let still = [state.wanted.take(), state.picked.take()]
+            .into_iter()
+            .flatten()
+            .find(|code| parcels.iter().any(|p| &p.kaek == code));
         state.picked = still.or_else(|| parcels.first().map(|p| p.kaek.clone()));
         state.parcels = parcels;
         let mut values = list_values(&state.parcels, state.picked.as_deref());
@@ -694,7 +775,6 @@ pub fn button_labels() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ocs_plugin_api::host::Handle;
 
     fn parcel(kaek: &str, handle: u64, area: f64) -> Drawn {
         Drawn {
@@ -857,5 +937,39 @@ mod tests {
         let mut p = parcel("060690203004", 100, 0.0);
         p.rings.push(vec![[4.0, 4.0], [6.0, 4.0], [6.0, 6.0], [4.0, 6.0]]);
         assert!((area(&p) - 96.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_list_moves_to_the_parcel_selected_in_the_drawing() {
+        // Handles 100/101 are the first parcel's outline and code, 200/201
+        // the second's.
+        let parcels = vec![parcel("060690203004", 100, 618.7), parcel("150320612133", 200, 23.2)];
+        let one = |h: u64| vec![Handle::new(h)];
+        // 300 is the forest map's colour inside the second parcel; 301 a
+        // fill left behind by a parcel that is gone.
+        let fills = HashMap::from([(Handle::new(300), "150320612133".to_string()), (Handle::new(301), "x".to_string())]);
+        assert_eq!(parcels_of(&parcels, &fills, &one(200)), ["150320612133"]);
+        assert_eq!(parcels_of(&parcels, &fills, &one(101)), ["060690203004"], "the code inside counts too");
+        assert_eq!(parcels_of(&parcels, &fills, &one(300)), ["150320612133"], "and so does the colour");
+        assert!(parcels_of(&parcels, &fills, &one(301)).is_empty());
+        assert!(parcels_of(&parcels, &fills, &one(999)).is_empty());
+        // Both entities of one parcel are one parcel; the order selected is kept.
+        let many = [200, 201, 999, 100].map(Handle::new);
+        assert_eq!(parcels_of(&parcels, &fills, &many), ["150320612133", "060690203004"]);
+
+        with_state(|state| {
+            *state = State { parcels: parcels.clone(), picked: Some("060690203004".into()), ..State::default() }
+        });
+        assert_eq!(follow(&one(200)), (vec!["150320612133".to_string()], true));
+        assert_eq!(picked().as_deref(), Some("150320612133"));
+        // The same again moves nothing; nor does a selection with no parcel.
+        assert!(!follow(&one(201)).1);
+        assert_eq!(follow(&one(999)), (Vec::new(), false));
+        assert_eq!(follow(&[]), (Vec::new(), false));
+        assert_eq!(picked().as_deref(), Some("150320612133"));
+        // Of several, the one selected last.
+        assert!(follow(&many).1);
+        assert_eq!(picked().as_deref(), Some("060690203004"));
+        with_state(|state| *state = State::default());
     }
 }

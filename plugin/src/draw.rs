@@ -290,6 +290,29 @@ pub fn fill_identities(entities: &[EntityType]) -> std::collections::HashSet<Str
         .collect()
 }
 
+/// The fills in the drawing and the parcel each lies in: a click on the
+/// colour inside a parcel is a click on the parcel.
+pub fn fill_owners(entities: &[EntityType]) -> std::collections::HashMap<Handle, String> {
+    entities
+        .iter()
+        .filter_map(|entity| {
+            let record = entity.common().extended_data.get_record(XDATA_APP)?;
+            let strings: Vec<&str> = record
+                .values
+                .iter()
+                .filter_map(|v| match v {
+                    XDataValue::String(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .collect();
+            match strings[..] {
+                [KIND_ZONE_FILL, _, kaek, _] => Some((entity.common().handle, kaek.to_string())),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 /// The categories of the forest map over a parcel and the ground each takes
 /// of it, from the polygons drawn.
 pub fn forest_shares(parcel: &[Vec<Point2>], zones: &[DrawnZone]) -> Vec<zones::Share> {
@@ -640,6 +663,8 @@ mod tests {
         let identity = fill_identity(&zone.identity(), "060690203004");
         assert_eq!(fill_identities(&fills), std::collections::HashSet::from([identity]));
         assert!(fill_identities(&zone_entities(&zone)).is_empty());
+        assert_eq!(fill_owners(&fills).values().collect::<Vec<_>>(), ["060690203004"]);
+        assert!(fill_owners(&zone_entities(&zone)).is_empty());
 
         // Never forest or grassland: no fill. Away from the parcel: none.
         assert!(fill_entities(&forest("ΑΑ", 6.0), "x", &parcel, 50).is_empty());

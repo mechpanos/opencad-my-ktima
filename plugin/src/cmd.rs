@@ -34,9 +34,15 @@ pub fn dispatch(host: &mut dyn HostApi, cmd: &str) -> bool {
         return false;
     }
     crate::host::remember(host);
+    // A parcel selected in the drawing is the one a command is about: the
+    // list moves to it before anything is asked of the list.
+    let (selected, moved) = crate::panel::follow(&host.selection());
+    if moved {
+        crate::panel::schedule();
+    }
     match name.as_str() {
         "KTM_PANEL" => crate::panel::show(host),
-        "KTM_ZONES" => zones(host, tail),
+        "KTM_ZONES" => zones(host, tail, selected),
         "KTM_PLAN" => plan(host, tail),
         "KTM_BG" => {
             // A number typed last picks the background outright, counted as
@@ -187,9 +193,16 @@ fn start(host: &mut dyn HostApi, job: Job) {
     }
 }
 
-fn zones(host: &mut dyn HostApi, tail: &str) {
-    let codes = if tail.is_empty() {
+fn zones(host: &mut dyn HostApi, tail: &str, selected: Vec<String>) {
+    let codes = if tail.is_empty() && selected.is_empty() {
         None
+    } else if tail.is_empty() {
+        // Parcels selected in the drawing are the ones meant.
+        host.push_info(&match selected.as_slice() {
+            [one] => format!("My Ktima: έλεγχος για το επιλεγμένο γεωτεμάχιο {one}."),
+            many => format!("My Ktima: έλεγχος για τα {} επιλεγμένα γεωτεμάχια.", many.len()),
+        });
+        Some(selected)
     } else {
         let (codes, refused) = parse_codes(tail);
         for text in &refused {

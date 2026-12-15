@@ -136,6 +136,15 @@ impl Host {
         added
     }
 
+    /// The entities selected in the drawing, in the order they were
+    /// selected. `None` when the host could not be asked.
+    pub fn selection(&self) -> Option<Vec<Handle>> {
+        match self.send(PluginRequest::GetSelection) {
+            Some(PluginResponse::Selection(handles)) => Some(handles),
+            _ => None,
+        }
+    }
+
     /// Make these entities the selection.
     pub fn select(&self, handles: Vec<Handle>) -> bool {
         matches!(
