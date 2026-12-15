@@ -7,7 +7,7 @@
 //! | `KTM_WINDOW [x,y x,y]` | draws every parcel touching a window |
 //! | `KTM_ZONES [codes]` | checks parcels against the forest map, Natura and archaeological zones, and draws the zones found |
 //! | `KTM_PLAN [code]` | shows the planning rules at a parcel: land use, building terms, decisions |
-//! | `KTM_BG [code]` | lays a decision's georeferenced diagram under the drawing |
+//! | `KTM_BG [code] [number]` | lays an aerial photograph or a decision's georeferenced diagram under the drawing |
 //! | `KTM_PANEL` | shows the list of the drawing's parcels |
 //! | `KTM_SET [key value]` | changes a setting; opens the settings dialog when bare |
 //! | `KTM_INFO` | lists the commands and the current settings |
@@ -39,8 +39,8 @@ pub fn dispatch(host: &mut dyn HostApi, cmd: &str) -> bool {
         "KTM_ZONES" => zones(host, tail),
         "KTM_PLAN" => plan(host, tail),
         "KTM_BG" => {
-            // A number typed last picks the diagram outright, counted as the
-            // window lists them — which is also how a script drives it.
+            // A number typed last picks the background outright, counted as
+            // the window lists them — which is also how a script drives it.
             let (tail, number) = trailing_number(tail);
             if let Ok(code) = code_or_none(host, tail) {
                 crate::background::command(host, code, number);
@@ -439,7 +439,7 @@ fn describe(s: &Settings) -> String {
 fn info(host: &mut dyn HostApi) {
     host.push_info(
         "My Ktima — εντολές: KTM_KAEK [ΚΑΕΚ…] · KTM_POINT (σημείο μέσα στο γεωτεμάχιο) · \
-         KTM_WINDOW (δύο γωνίες) · KTM_ZONES [ΚΑΕΚ…] (δασικά, Natura, αρχαιολογικά) · KTM_PLAN [ΚΑΕΚ] (πολεοδομικά στοιχεία) · KTM_BG [ΚΑΕΚ] (υπόβαθρο διαγράμματος) · KTM_PANEL (λίστα γεωτεμαχίων) · KTM_SET [LAYER|TEXT|LABEL|MAX|URL τιμή] · KTM_HELP (βοήθεια).",
+         KTM_WINDOW (δύο γωνίες) · KTM_ZONES [ΚΑΕΚ…] (δασικά, Natura, αρχαιολογικά) · KTM_PLAN [ΚΑΕΚ] (πολεοδομικά στοιχεία) · KTM_BG [ΚΑΕΚ] (υπόβαθρο: αεροφωτογραφία ή διάγραμμα) · KTM_PANEL (λίστα γεωτεμαχίων) · KTM_SET [LAYER|TEXT|LABEL|MAX|URL τιμή] · KTM_HELP (βοήθεια).",
     );
     let settings = state::settings().clone();
     host.push_info(&describe(&settings));

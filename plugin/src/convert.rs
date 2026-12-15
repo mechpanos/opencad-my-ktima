@@ -85,10 +85,7 @@ pub fn to_jpeg(bytes: &[u8], tiles: &Tiles, placement: &Placement) -> Result<Con
         return Err("κανένα τμήμα της εικόνας δεν διαβάστηκε".to_string());
     }
 
-    let mut jpeg = Vec::new();
-    jpeg_encoder::Encoder::new(&mut jpeg, QUALITY)
-        .encode(&picture, out_width as u16, out_height as u16, jpeg_encoder::ColorType::Rgb)
-        .map_err(|e| format!("η εικόνα δεν γράφτηκε ({e})"))?;
+    let jpeg = encode(&picture, out_width, out_height)?;
 
     // The top-left corner stays where it was; the pixels grew, and the last
     // row and column may now reach a little past the old edge.
@@ -105,16 +102,80 @@ pub fn to_jpeg(bytes: &[u8], tiles: &Tiles, placement: &Placement) -> Result<Con
 }
 
 /// One tile as rows of red, green, blue. `None` for a tile that does not
-/// decode, or not to the size and colours the image says its tiles have.
-fn decode(jpeg: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+/// decode, or not to the size the image says its tiles have. A tile in
+/// shades of grey — an old photograph — comes back grey in all three.
+pub(crate) fn decode(jpeg: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
     let mut decoder = jpeg_decoder::Decoder::new(jpeg);
     let pixels = decoder.decode().ok()?;
     let info = decoder.info()?;
-    (info.pixel_format == jpeg_decoder::PixelFormat::RGB24
-        && info.width as u32 == width
-        && info.height as u32 == height
-        && pixels.len() == (width * height * 3) as usize)
-        .then_some(pixels)
+    if info.width as u32 != width || info.height as u32 != height {
+        return None;
+    }
+    let count = (width * height) as usize;
+    match info.pixel_format {
+        jpeg_decoder::PixelFormat::RGB24 if pixels.len() == count * 3 => Some(pixels),
+        jpeg_decoder::PixelFormat::L8 if pixels.len() == count => {
+            Some(pixels.iter().flat_map(|grey| [*grey; 3]).collect())
+        }
+        _ => None,
+    }
+}
+
+/// A map tile as rows of red, green, blue, whichever of the two kinds the
+/// service chose to keep it in. `None` for one that does not decode to the
+/// size a tile has.
+pub(crate) fn decode_tile(bytes: &[u8], side: u32) -> Option<Vec<u8>> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        decode_png(bytes, side, side)
+    } else {
+        decode(bytes, side, side)
+    }
+}
+
+/// A PNG as rows of red, green, blue. What is see-through shows the white
+/// of paper behind it.
+fn decode_png(bytes: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    // Palettes spelt out, sixteen bits cut to eight.
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().ok()?;
+    let mut buffer = vec![0u8; reader.output_buffer_size()];
+    let frame = reader.next_frame(&mut buffer).ok()?;
+    if frame.width != width || frame.height != height || frame.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    let pixels = &buffer[..frame.buffer_size()];
+    let over_white = |value: u8, alpha: u8| ((value as u32 * alpha as u32 + 255 * (255 - alpha as u32)) / 255) as u8;
+    let rgb: Vec<u8> = match frame.color_type {
+        png::ColorType::Rgb => pixels.to_vec(),
+        png::ColorType::Rgba => {
+            pixels.chunks_exact(4).flat_map(|p| [over_white(p[0], p[3]), over_white(p[1], p[3]), over_white(p[2], p[3])]).collect()
+        }
+        png::ColorType::Grayscale => pixels.iter().flat_map(|grey| [*grey; 3]).collect(),
+        png::ColorType::GrayscaleAlpha => pixels.chunks_exact(2).flat_map(|p| [over_white(p[0], p[1]); 3]).collect(),
+        png::ColorType::Indexed => return None,
+    };
+    (rgb.len() == (width * height * 3) as usize).then_some(rgb)
+}
+
+/// Rows of red, green, blue as a JPEG. The error is a phrase for the user.
+pub(crate) fn encode(pixels: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+    if width > u16::MAX as u32 || height > u16::MAX as u32 {
+        return Err("η εικόνα είναι πολύ μεγάλη για να γραφτεί".to_string());
+    }
+    let mut jpeg = Vec::new();
+    jpeg_encoder::Encoder::new(&mut jpeg, QUALITY)
+        .encode(pixels, width as u16, height as u16, jpeg_encoder::ColorType::Rgb)
+        .map_err(|e| format!("η εικόνα δεν γράφτηκε ({e})"))?;
+    Ok(jpeg)
+}
+
+/// The size of a JPEG, across and down, read from its header.
+pub(crate) fn jpeg_size(jpeg: &[u8]) -> Option<[u32; 2]> {
+    let mut decoder = jpeg_decoder::Decoder::new(jpeg);
+    decoder.read_info().ok()?;
+    let info = decoder.info()?;
+    Some([info.width as u32, info.height as u32])
 }
 
 /// The world file that goes with a picture: what other programs read to put
@@ -192,6 +253,36 @@ mod tests {
         assert!(pixels[..3].iter().all(|v| *v > 240), "the lost tile is white");
 
         assert!(to_jpeg(&SAMPLE[..600], &tiles, &placement).is_err());
+    }
+
+    fn png_of(color: png::ColorType, pixels: &[u8], side: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, side, side);
+        encoder.set_color(color);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.write_header().unwrap().write_image_data(pixels).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn a_tile_is_read_whether_it_is_a_jpeg_or_a_png() {
+        // Grey, as an old photograph is.
+        let grey = png_of(png::ColorType::Grayscale, &[100u8; 16], 4);
+        assert_eq!(decode_tile(&grey, 4).unwrap(), vec![100u8; 48]);
+        // Half see-through black over paper is mid grey; fully see-through is paper.
+        let mut rgba = vec![0u8; 64];
+        for (i, pixel) in rgba.chunks_exact_mut(4).enumerate() {
+            pixel[3] = if i == 0 { 0 } else { 128 };
+        }
+        let seen = decode_tile(&png_of(png::ColorType::Rgba, &rgba, 4), 4).unwrap();
+        assert_eq!(&seen[..3], [255, 255, 255]);
+        assert!((seen[3] as i32 - 127).abs() <= 1);
+
+        let jpeg = encode(&[200u8; 8 * 8 * 3], 8, 8).unwrap();
+        assert!(decode_tile(&jpeg, 8).unwrap().iter().all(|v| (*v as i32 - 200).abs() <= 3));
+        // Not the size a tile has, or not a picture at all.
+        assert!(decode_tile(&grey, 8).is_none());
+        assert!(decode_tile(b"<html>", 4).is_none());
     }
 
     #[test]

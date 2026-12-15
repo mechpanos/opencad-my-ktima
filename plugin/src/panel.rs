@@ -190,7 +190,7 @@ fn layout() -> PanelDef {
                     default_index: 0,
                 },
                 DialogControl::row(vec![button(PLAN_OPEN, "Άνοιγμα εγγράφου", None)]),
-                DialogControl::row(vec![button("ktm_background", "Υπόβαθρο διαγράμματος…", Some("KTM_BG"))]),
+                DialogControl::row(vec![button("ktm_background", "Υπόβαθρο…", Some("KTM_BG"))]),
             ],
             collapsed: false,
         })

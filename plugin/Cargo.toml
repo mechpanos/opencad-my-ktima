@@ -25,3 +25,6 @@ ureq = { version = "3", default-features = false, features = ["rustls", "platfor
 # as one plain JPEG.
 jpeg-decoder = { version = "0.3", default-features = false }
 jpeg-encoder = "0.6"
+# The old aerial photographs come as map tiles, most of them JPEG and here
+# and there a PNG.
+png = "0.17"

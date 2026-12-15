@@ -13,5 +13,7 @@ license = "GPL-3.0-only"
 opt-level = 3
 [profile.dev.package.jpeg-encoder]
 opt-level = 3
+[profile.dev.package.png]
+opt-level = 3
 [profile.dev.package.ocs-myktima]
 opt-level = 2

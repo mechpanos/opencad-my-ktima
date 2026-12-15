@@ -41,6 +41,12 @@ pub fn get(url: &str) -> Result<String, String> {
 
 /// Fetch a file. The error is a sentence for the user.
 pub fn download(url: &str) -> Result<Vec<u8>, String> {
+    download_if_there(url)?.ok_or_else(|| "Ο διακομιστής απάντησε με σφάλμα HTTP 404 για το αρχείο.".to_string())
+}
+
+/// Fetch a file that may not exist: `None` when the server says it has no
+/// such file, which for a map tile means nothing was photographed there.
+pub fn download_if_there(url: &str) -> Result<Option<Vec<u8>>, String> {
     static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
     let agent = AGENT.get_or_init(|| {
         ureq::Agent::config_builder()
@@ -50,15 +56,20 @@ pub fn download(url: &str) -> Result<Vec<u8>, String> {
             .build()
             .new_agent()
     });
-    let mut response = agent.get(url).call().map_err(|e| match e {
-        ureq::Error::StatusCode(code) => format!("Ο διακομιστής απάντησε με σφάλμα HTTP {code} για το αρχείο."),
-        ureq::Error::Timeout(_) => "Η λήψη του αρχείου δεν ολοκληρώθηκε εγκαίρως.".to_string(),
-        other => format!("Δεν ήταν δυνατή η λήψη του αρχείου ({other})."),
-    })?;
+    let mut response = match agent.get(url).call() {
+        Ok(response) => response,
+        Err(ureq::Error::StatusCode(404)) => return Ok(None),
+        Err(ureq::Error::StatusCode(code)) => {
+            return Err(format!("Ο διακομιστής απάντησε με σφάλμα HTTP {code} για το αρχείο."))
+        }
+        Err(ureq::Error::Timeout(_)) => return Err("Η λήψη του αρχείου δεν ολοκληρώθηκε εγκαίρως.".to_string()),
+        Err(other) => return Err(format!("Δεν ήταν δυνατή η λήψη του αρχείου ({other}).")),
+    };
     response
         .body_mut()
         .with_config()
         .limit(MAX_FILE)
         .read_to_vec()
+        .map(Some)
         .map_err(|e| format!("Το αρχείο δεν κατέβηκε ολόκληρο ({e})."))
 }
