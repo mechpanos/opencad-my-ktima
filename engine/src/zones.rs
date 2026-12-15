@@ -217,6 +217,77 @@ pub fn forest_meaning(code: &str) -> Option<String> {
     Some(format!("παλαιά {}, σήμερα {}", letter(first)?, letter(second)?))
 }
 
+/// How a category of the forest map is shown: by what the land is today,
+/// and by what it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Shade {
+    /// Forest then and now (ΔΔ), or forest by an act of the administration.
+    Forest,
+    /// Grassland that has become forest (ΧΔ).
+    ForestFromGrass,
+    /// Other land that has become forest (ΑΔ).
+    ForestNew,
+    /// Forest that is other land today (ΔΑ).
+    ForestLost,
+    /// Grassland then and now (ΧΧ), or by an act of the administration.
+    Grass,
+    /// Forest that is grassland today (ΔΧ).
+    GrassFromForest,
+    /// Other land that has become grassland (ΑΧ).
+    GrassNew,
+    /// Grassland that is other land today (ΧΑ).
+    GrassLost,
+}
+
+/// The shade of a category, or `None` for one that was never forest or
+/// grassland — ΑΑ, ΠΑ — and for anything that is not a category.
+pub fn forest_shade(code: &str) -> Option<Shade> {
+    let mut letters = code.chars();
+    let (then, now) = (letters.next()?, letters.next()?);
+    if letters.next().is_some() {
+        return None;
+    }
+    match (then, now) {
+        ('Δ' | 'Π', 'Δ') => Some(Shade::Forest),
+        ('Χ', 'Δ') => Some(Shade::ForestFromGrass),
+        ('Α', 'Δ') => Some(Shade::ForestNew),
+        ('Δ', 'Α') => Some(Shade::ForestLost),
+        ('Χ' | 'Π', 'Χ') => Some(Shade::Grass),
+        ('Δ', 'Χ') => Some(Shade::GrassFromForest),
+        ('Α', 'Χ') => Some(Shade::GrassNew),
+        ('Χ', 'Α') => Some(Shade::GrassLost),
+        _ => None,
+    }
+}
+
+/// How much of a parcel one category of the forest map takes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Share {
+    pub code: String,
+    /// Square metres of the parcel under this category.
+    pub area: f64,
+}
+
+/// The categories of the forest map over a parcel and the ground each takes
+/// of it, the largest first. `polygons` are the map's polygons, each with
+/// its category; those that only touch the parcel take nothing and are left
+/// out.
+pub fn forest_shares(parcel: &[Vec<Point2>], polygons: &[(&str, &[Vec<Point2>])]) -> Vec<Share> {
+    let mut shares: Vec<Share> = Vec::new();
+    for (code, rings) in polygons {
+        let area = crate::clip::area(&crate::clip::common(rings, parcel));
+        if area <= 0.0 {
+            continue;
+        }
+        match shares.iter_mut().find(|share| share.code == *code) {
+            Some(share) => share.area += area,
+            None => shares.push(Share { code: code.to_string(), area }),
+        }
+    }
+    shares.sort_by(|a, b| b.area.total_cmp(&a.area).then_with(|| a.code.cmp(&b.code)));
+    shares
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,5 +351,42 @@ mod tests {
         assert_eq!(forest_meaning("ΠΑ").as_deref(), Some("πράξη της διοίκησης· σήμερα άλλης μορφής"));
         assert_eq!(forest_meaning("??"), None);
         assert_eq!(forest_meaning(""), None);
+    }
+
+    #[test]
+    fn a_category_is_shaded_by_what_the_land_is_and_was() {
+        assert_eq!(forest_shade("ΔΔ"), Some(Shade::Forest));
+        assert_eq!(forest_shade("ΠΔ"), Some(Shade::Forest));
+        assert_eq!(forest_shade("ΔΑ"), Some(Shade::ForestLost));
+        assert_eq!(forest_shade("ΑΔ"), Some(Shade::ForestNew));
+        assert_eq!(forest_shade("ΧΧ"), Some(Shade::Grass));
+        assert_eq!(forest_shade("ΧΑ"), Some(Shade::GrassLost));
+        // Never forest or grassland: nothing to shade.
+        assert_eq!(forest_shade("ΑΑ"), None);
+        assert_eq!(forest_shade("ΠΑ"), None);
+        assert_eq!(forest_shade("ΑΝ"), None);
+        assert_eq!(forest_shade(""), None);
+        assert_eq!(forest_shade("ΔΔΔ"), None);
+    }
+
+    #[test]
+    fn a_parcel_is_shared_out_among_the_categories_over_it() {
+        let square = |x: f64, side: f64| vec![vec![[x, 0.0], [x + side, 0.0], [x + side, side], [x, side]]];
+        let parcel = square(0.0, 10.0);
+        // Forest over the left three metres, in two polygons; other land
+        // over the rest; a polygon next door that only touches.
+        let (a, b, c, d) = (
+            vec![vec![[-5.0, 0.0], [3.0, 0.0], [3.0, 4.0], [-5.0, 4.0]]],
+            vec![vec![[-5.0, 4.0], [3.0, 4.0], [3.0, 10.0], [-5.0, 10.0]]],
+            vec![vec![[3.0, 0.0], [20.0, 0.0], [20.0, 10.0], [3.0, 10.0]]],
+            square(10.0, 10.0),
+        );
+        let shares = forest_shares(&parcel, &[("ΔΔ", &a), ("ΑΑ", &c), ("ΔΔ", &b), ("ΔΑ", &d)]);
+        assert_eq!(shares.len(), 2);
+        assert_eq!(shares[0].code, "ΑΑ");
+        assert!((shares[0].area - 70.0).abs() < 1e-6);
+        assert_eq!(shares[1].code, "ΔΔ");
+        assert!((shares[1].area - 30.0).abs() < 1e-6);
+        assert!(forest_shares(&parcel, &[]).is_empty());
     }
 }

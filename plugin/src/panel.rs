@@ -73,6 +73,8 @@ const PLAN_OPEN: &str = "ktm_plan_open";
 /// What the planning table is headed with before anything was looked up.
 const NO_PLAN: &str = "Πατήστε «Πολεοδομικά» για το γεωτεμάχιο του καταλόγου.";
 const REFRESH: &str = "ktm_refresh";
+/// How the forest map shares out the picked parcel.
+const FOREST_TABLE: &str = "ktm_forest_table";
 
 /// What the pick-list and the table say when the drawing has no parcels.
 const NONE: &str = "—";
@@ -165,6 +167,14 @@ fn layout() -> PanelDef {
             ])
             .collect(),
             collapsed: false,
+        })
+        .with_control(DialogControl::Table {
+            id: FOREST_TABLE.to_string(),
+            label: Some("Δασικός χαρακτήρας του γεωτεμαχίου".to_string()),
+            headers: vec!["Χαρακτήρας".to_string(), "Εμβαδόν".to_string(), "%".to_string()],
+            rows: Vec::new(),
+            allow_add: false,
+            allow_delete: false,
         })
         .with_control(DialogControl::Label {
             id: PLAN_TITLE.to_string(),
@@ -328,6 +338,7 @@ fn fact_values(state: &State) -> HashMap<String, DialogValue> {
         .picked
         .as_ref()
         .and_then(|code| state.parcels.iter().find(|p| &p.kaek == code));
+    let mut forest_rows: Vec<Vec<String>> = Vec::new();
     let texts: [String; 9] = match parcel {
         None => Default::default(),
         Some(p) => {
@@ -347,6 +358,24 @@ fn fact_values(state: &State) -> HashMap<String, DialogValue> {
             );
             let mut next = || found.next().unwrap_or_default();
             let (forest, natura, archaeology) = (next(), next(), next());
+            // The forest map is told by how much of the parcel each category
+            // takes, when the polygons drawn say so.
+            let whole = ktima_engine::clip::shape_area(&p.rings);
+            let shares = draw::forest_shares(&p.rings, &state.zones);
+            let forest = match shares.is_empty() {
+                true => forest,
+                false => shares.iter().map(|s| draw::share_words(s, whole)).collect::<Vec<_>>().join(" · "),
+            };
+            forest_rows = shares
+                .iter()
+                .map(|share| {
+                    let name = match ktima_engine::zones::forest_meaning(&share.code) {
+                        Some(meaning) => format!("{} — {meaning}", share.code),
+                        None => share.code.clone(),
+                    };
+                    vec![name, draw::area_text(share.area), draw::percent(share.area, whole)]
+                })
+                .collect();
             [
                 draw::area_text(area(p)),
                 if p.perimeter > 0.0 { format!("{:.2} μ.", p.perimeter) } else { NONE.to_string() },
@@ -364,6 +393,7 @@ fn fact_values(state: &State) -> HashMap<String, DialogValue> {
         .iter()
         .zip(texts)
         .map(|((id, _), text)| (id.to_string(), DialogValue::Text(text)))
+        .chain([(FOREST_TABLE.to_string(), DialogValue::Table(forest_rows))])
         .collect()
 }
 
@@ -779,7 +809,19 @@ mod tests {
             identity: "x".into(),
             rings: vec![vec![[5.0, 5.0], [50.0, 5.0], [50.0, 50.0], [5.0, 50.0]]],
         }];
-        assert_eq!(text(&fact_values(&state), "ktm_forest"), "ΔΑ");
+        // The zone takes the 5 × 5 corner of the 10 × 10 parcel.
+        let facts = fact_values(&state);
+        assert_eq!(text(&facts, "ktm_forest"), "ΔΑ 25%");
+        assert_eq!(
+            facts[FOREST_TABLE],
+            DialogValue::Table(vec![vec![
+                "ΔΑ — παλαιά δασική, σήμερα άλλης μορφής".to_string(),
+                "25 τ.μ.".to_string(),
+                "25%".to_string()
+            ]])
+        );
+        state.zones.clear();
+        assert_eq!(fact_values(&state)[FOREST_TABLE], DialogValue::Table(Vec::new()));
     }
 
     #[test]

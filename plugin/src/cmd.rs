@@ -325,6 +325,21 @@ fn apply(settings: &mut Settings, key: &str, value: &str) -> Result<(), String> 
                 .filter(|n| (1..=20_000).contains(n))
                 .ok_or("το όριο είναι ακέραιος από 1 έως 20000.")?
         }
+        "FILL" | "ΓΕΜΙΣΜΑ" => {
+            settings.forest_fill = match upper.as_str() {
+                "ON" | "ΝΑΙ" | "1" => true,
+                "OFF" | "ΟΧΙ" | "0" => false,
+                _ => return Err("το γέμισμα του δασικού χάρτη είναι ON ή OFF.".into()),
+            }
+        }
+        "TRANSPARENCY" | "ΔΙΑΦΑΝΕΙΑ" => {
+            settings.fill_transparency = value
+                .trim_end_matches('%')
+                .parse::<u8>()
+                .ok()
+                .filter(|t| *t <= 90)
+                .ok_or("η διαφάνεια είναι ακέραιος από 0 έως 90 (τοις εκατό).")?
+        }
         // The command line upper-cases what is typed, which a web address
         // does not survive — a new address is entered in the dialog. Going
         // back to the built-in one is safe to type.
@@ -336,7 +351,7 @@ fn apply(settings: &mut Settings, key: &str, value: &str) -> Result<(), String> 
                     .into(),
             )
         }
-        _ => return Err("χρήση: KTM_SET <LAYER|TEXT|LABEL|MAX|URL> <τιμή>.".into()),
+        _ => return Err("χρήση: KTM_SET <LAYER|TEXT|LABEL|MAX|FILL|TRANSPARENCY|URL> <τιμή>.".into()),
     }
     Ok(())
 }
@@ -368,6 +383,19 @@ fn settings_dialog(current: &Settings) -> DialogDef {
             min: Some(1.0),
             max: Some(20_000.0),
             step: Some(100.0),
+        })
+        .with_control(DialogControl::Checkbox {
+            id: "fill".to_string(),
+            label: "Γέμισμα του δασικού χάρτη μέσα στα γεωτεμάχια".to_string(),
+            default: current.forest_fill,
+        })
+        .with_control(DialogControl::Number {
+            id: "transparency".to_string(),
+            label: "Διαφάνεια γεμίσματος % (0 = αδιαφανές, έως 90)".to_string(),
+            default: current.fill_transparency as f64,
+            min: Some(0.0),
+            max: Some(90.0),
+            step: Some(10.0),
         })
         .with_control(DialogControl::Text {
             id: "url".to_string(),
@@ -401,6 +429,14 @@ fn edited_settings(current: &Settings, values: &crate::ask::Answer) -> (Settings
             edited.max_parcels = (n.round() as usize).min(20_000);
         }
     }
+    if let Some(DialogValue::Bool(fill)) = values.get("fill") {
+        edited.forest_fill = *fill;
+    }
+    if let Some(DialogValue::Number(t)) = values.get("transparency") {
+        if t.is_finite() && *t >= 0.0 {
+            edited.fill_transparency = t.round().min(90.0) as u8;
+        }
+    }
     if let Some(DialogValue::Text(url)) = values.get("url") {
         let url = url.trim();
         if url.is_empty() {
@@ -429,17 +465,19 @@ fn describe(s: &Settings) -> String {
         s.endpoint.clone()
     };
     format!(
-        "My Ktima: επίπεδο «{}», ετικέτα ΚΑΕΚ {}, ύψος κειμένου {text}, όριο παραθύρου {} γεωτεμάχια, υπηρεσία {endpoint}.",
+        "My Ktima: επίπεδο «{}», ετικέτα ΚΑΕΚ {}, ύψος κειμένου {text}, όριο παραθύρου {} γεωτεμάχια, \
+         γέμισμα δασικού χάρτη {}, υπηρεσία {endpoint}.",
         s.layer,
         if s.label { "ναι" } else { "όχι" },
-        s.max_parcels
+        s.max_parcels,
+        if s.forest_fill { format!("ναι με διαφάνεια {}%", s.fill_transparency) } else { "όχι".to_string() }
     )
 }
 
 fn info(host: &mut dyn HostApi) {
     host.push_info(
         "My Ktima — εντολές: KTM_KAEK [ΚΑΕΚ…] · KTM_POINT (σημείο μέσα στο γεωτεμάχιο) · \
-         KTM_WINDOW (δύο γωνίες) · KTM_ZONES [ΚΑΕΚ…] (δασικά, Natura, αρχαιολογικά) · KTM_PLAN [ΚΑΕΚ] (πολεοδομικά στοιχεία) · KTM_BG [ΚΑΕΚ] (υπόβαθρο: αεροφωτογραφία ή διάγραμμα) · KTM_PANEL (λίστα γεωτεμαχίων) · KTM_SET [LAYER|TEXT|LABEL|MAX|URL τιμή] · KTM_HELP (βοήθεια).",
+         KTM_WINDOW (δύο γωνίες) · KTM_ZONES [ΚΑΕΚ…] (δασικά, Natura, αρχαιολογικά) · KTM_PLAN [ΚΑΕΚ] (πολεοδομικά στοιχεία) · KTM_BG [ΚΑΕΚ] (υπόβαθρο: αεροφωτογραφία ή διάγραμμα) · KTM_PANEL (λίστα γεωτεμαχίων) · KTM_SET [LAYER|TEXT|LABEL|MAX|FILL|TRANSPARENCY|URL τιμή] · KTM_HELP (βοήθεια).",
     );
     let settings = state::settings().clone();
     host.push_info(&describe(&settings));
@@ -472,7 +510,7 @@ mod tests {
         // The window offers every setting it reads back.
         let dialog = settings_dialog(&current);
         let ids: Vec<&str> = dialog.rows.iter().flat_map(|r| &r.controls).filter_map(|c| c.id()).collect();
-        assert_eq!(ids, ["layer", "label", "text", "max", "url"]);
+        assert_eq!(ids, ["layer", "label", "text", "max", "fill", "transparency", "url"]);
     }
 
     #[test]

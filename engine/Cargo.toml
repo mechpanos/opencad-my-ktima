@@ -7,3 +7,5 @@ license.workspace = true
 
 [dependencies]
 serde_json = "1"
+# Cutting one polygon by another, for the part of a zone that lies in a parcel.
+i_overlay = "4"

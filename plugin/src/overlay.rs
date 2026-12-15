@@ -90,19 +90,40 @@ pub fn run(host: &Host, codes: Option<Vec<String>>, get: &dyn Fn(&str) -> Result
         }
     }
 
-    // Draw what is not in the drawing yet.
+    // Draw what is not in the drawing yet: the fills of the forest map
+    // inside each parcel first, so that the outlines are drawn over them.
     let already: HashSet<String> = draw::drawn_zones(&entities).into_iter().map(|z| z.identity).collect();
     let new: Vec<&Zone> = found.iter().filter(|z| !already.contains(&z.identity())).collect();
-    if !new.is_empty() {
-        for theme in Theme::ALL {
-            if new.iter().any(|z| z.kind.theme() == theme) {
-                let (layer, colour) = draw::zone_layer(theme);
-                host.ensure_layer_coloured(layer, colour);
+    let (fill, transparency) = {
+        let settings = crate::state::settings();
+        (settings.forest_fill, settings.fill_transparency)
+    };
+    let filled = draw::fill_identities(&entities);
+    let mut fills = Vec::new();
+    let mut layers: Vec<(String, u8)> = Vec::new();
+    if fill {
+        for parcel in &targets {
+            for zone in found.iter().filter(|z| z.kind == Kind::Forest) {
+                if filled.contains(&draw::fill_identity(&zone.identity(), &parcel.kaek)) {
+                    continue;
+                }
+                let pieces = draw::fill_entities(zone, &parcel.kaek, &parcel.rings, transparency);
+                if !pieces.is_empty() {
+                    layers.push(draw::zone_layer(zone.kind, &zone.code));
+                    fills.extend(pieces);
+                }
             }
         }
-        let entities: Vec<_> = new.iter().flat_map(|z| draw::zone_entities(z)).collect();
-        host.add("Ζώνες γεωτεμαχίων", entities);
     }
+    layers.extend(new.iter().map(|z| draw::zone_layer(z.kind, &z.code)));
+    layers.sort();
+    layers.dedup();
+    for (layer, colour) in &layers {
+        host.ensure_layer_coloured(layer, *colour);
+    }
+    let pieces = fills.len();
+    let entities: Vec<_> = fills.into_iter().chain(new.iter().flat_map(|z| draw::zone_entities(z))).collect();
+    host.add("Ζώνες γεωτεμαχίων", entities);
 
     for parcel in &targets {
         host.info(&report(parcel, &found, &failed));
@@ -113,6 +134,13 @@ pub fn run(host: &Host, codes: Option<Vec<String>>, get: &dyn Fn(&str) -> Result
         (new, 0) => format!("My Ktima: σχεδιάστηκαν {new} πολύγωνα ζωνών, το καθένα στο επίπεδο του είδους του."),
         (new, old) => format!("My Ktima: σχεδιάστηκαν {new} πολύγωνα ζωνών· {old} υπήρχαν ήδη στο σχέδιο."),
     });
+    if pieces > 0 {
+        host.info(&format!(
+            "My Ktima: ο δασικός χάρτης χρωματίστηκε μέσα στα γεωτεμάχια ({pieces} τμήματα), κάθε χαρακτήρας στο \
+             επίπεδό του «{}-…».",
+            draw::FOREST_LAYER
+        ));
+    }
     crate::panel::checked(targets.iter().map(|p| p.kaek.clone()), &failed);
 }
 
@@ -137,15 +165,34 @@ fn report(parcel: &Drawn, found: &[Zone], failed: &[Theme]) -> String {
         (Theme::Natura, "Natura 2000"),
         (Theme::Archaeology, "αρχαιολογικά"),
     ] {
-        let mut words: Vec<String> = found
-            .iter()
-            .filter(|z| z.kind.theme() == theme && geom::overlap(&parcel.rings, &z.rings))
-            .map(|z| match zones::forest_meaning(&z.code).filter(|_| z.kind == Kind::Forest) {
-                Some(meaning) => format!("{} ({meaning})", z.code),
-                None => draw::zone_words(z.kind, &z.code),
-            })
-            .collect();
-        words.sort();
+        let mut words: Vec<String> = if theme == Theme::Forest {
+            // The forest map by how much of the parcel each category takes.
+            let polygons: Vec<(&str, &[Vec<Point2>])> = found
+                .iter()
+                .filter(|z| z.kind == Kind::Forest)
+                .map(|z| (z.code.as_str(), z.rings.as_slice()))
+                .collect();
+            let whole = ktima_engine::clip::shape_area(&parcel.rings);
+            zones::forest_shares(&parcel.rings, &polygons)
+                .iter()
+                .map(|share| {
+                    let size = format!("{}, {}", draw::area_text(share.area), draw::percent(share.area, whole));
+                    match zones::forest_meaning(&share.code) {
+                        Some(meaning) => format!("{} {size} ({meaning})", share.code),
+                        None => format!("{} {size}", share.code),
+                    }
+                })
+                .collect()
+        } else {
+            let mut words: Vec<String> = found
+                .iter()
+                .filter(|z| z.kind.theme() == theme && geom::overlap(&parcel.rings, &z.rings))
+                .map(|z| draw::zone_words(z.kind, &z.code))
+                .collect();
+            words.sort();
+            words.dedup();
+            words
+        };
         words.dedup();
         parts.push(format!(
             "{title}: {}",
@@ -209,7 +256,7 @@ mod tests {
         ];
         assert_eq!(
             report(&p, &found, &[]),
-            "My Ktima: 060690203004 — δασικός χάρτης: ΔΑ (παλαιά δασική, σήμερα άλλης μορφής) · \
+            "My Ktima: 060690203004 — δασικός χάρτης: ΔΑ 40 τ.μ., 40% (παλαιά δασική, σήμερα άλλης μορφής) · \
              Natura 2000: GR2320012 (SPA) · αρχαιολογικά: καμία ζώνη."
         );
     }

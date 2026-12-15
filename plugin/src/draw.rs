@@ -1,12 +1,14 @@
 //! Parcels as drawing entities, and reading back the ones already drawn.
 
-use ocs_plugin_api::host::acadrust::entities::{ImageDisplayFlags, LwPolyline, LwVertex, RasterImage, Text};
-use ocs_plugin_api::host::acadrust::types::{Vector2, Vector3};
+use ocs_plugin_api::host::acadrust::entities::{
+    BoundaryEdge, BoundaryPath, Hatch, ImageDisplayFlags, LwPolyline, LwVertex, PolylineEdge, RasterImage, Text,
+};
+use ocs_plugin_api::host::acadrust::types::{Color, Transparency, Vector2, Vector3};
 use ocs_plugin_api::host::{EntityType, ExtendedDataRecord, Handle, XDataValue};
 
 use ktima_engine::geom::{self, Point2};
 use ktima_engine::service::Parcel;
-use ktima_engine::zones::{Kind, Theme, Zone};
+use ktima_engine::zones::{self, Kind, Shade, Theme, Zone};
 
 /// The XDATA application every entity of this add-on is tagged under.
 pub const XDATA_APP: &str = "MYKTIMA";
@@ -20,6 +22,10 @@ const KIND_LABEL: &str = "LABEL";
 const KIND_ZONE: &str = "ZONE";
 /// First XDATA value of the category written inside a forest polygon.
 const KIND_ZONE_LABEL: &str = "ZONE_LABEL";
+/// First XDATA value of the fill of a forest polygon inside a parcel. The
+/// values after it are the category, the parcel's code, and what tells the
+/// fill from every other: the polygon's identity and the parcel's code.
+const KIND_ZONE_FILL: &str = "ZONE_FILL";
 /// First XDATA value of a diagram laid under the drawing. The value after
 /// it is the address the image was fetched from.
 const KIND_BACKGROUND: &str = "BACKGROUND";
@@ -183,27 +189,145 @@ pub fn drawn(entities: &[EntityType]) -> Vec<Drawn> {
     parcels
 }
 
-/// The drawing layer the zones of a theme go on, and the colour it is given
-/// when it is created.
-pub fn zone_layer(theme: Theme) -> (&'static str, u8) {
-    match theme {
-        Theme::Forest => ("ΔΑΣΙΚΟΣ ΧΑΡΤΗΣ", 3),
-        Theme::Natura => ("NATURA 2000", 5),
-        Theme::Archaeology => ("ΑΡΧΑΙΟΛΟΓΙΚΕΣ ΖΩΝΕΣ", 6),
+/// The drawing layer a zone goes on, and the colour the layer is given
+/// when it is created. Each category of the forest map has a layer of its
+/// own — `ΔΑΣΙΚΟΣ ΧΑΡΤΗΣ-ΔΔ` — so that one can be shown without the rest.
+pub fn zone_layer(kind: Kind, code: &str) -> (String, u8) {
+    match kind.theme() {
+        Theme::Forest => {
+            // Only what a category is written with; anything else could not
+            // be told from the punctuation of a layer name.
+            let category: String = code.chars().filter(|c| c.is_alphanumeric()).collect();
+            let name = if category.is_empty() { FOREST_LAYER.to_string() } else { format!("{FOREST_LAYER}-{category}") };
+            (name, 3)
+        }
+        Theme::Natura => ("NATURA 2000".to_string(), 5),
+        Theme::Archaeology => ("ΑΡΧΑΙΟΛΟΓΙΚΕΣ ΖΩΝΕΣ".to_string(), 6),
+    }
+}
+
+/// What the layers of the forest map are named after.
+pub const FOREST_LAYER: &str = "ΔΑΣΙΚΟΣ ΧΑΡΤΗΣ";
+
+/// The colour a shade of the forest map is filled with: greens for what is
+/// or was forest, the darker the more it is forest; ochres the same way for
+/// grassland.
+pub fn shade_colour(shade: Shade) -> [u8; 3] {
+    match shade {
+        Shade::Forest => [0, 120, 0],
+        Shade::ForestFromGrass => [60, 140, 40],
+        Shade::ForestLost => [120, 200, 90],
+        Shade::ForestNew => [190, 235, 160],
+        Shade::Grass => [190, 150, 40],
+        Shade::GrassFromForest => [130, 140, 40],
+        Shade::GrassLost => [225, 200, 110],
+        Shade::GrassNew => [240, 225, 160],
+    }
+}
+
+/// What tells the fill of one forest polygon in one parcel from the others.
+pub fn fill_identity(zone_identity: &str, kaek: &str) -> String {
+    format!("{zone_identity}|{kaek}")
+}
+
+/// The fills of one forest polygon inside one parcel: the ground they share,
+/// in the colour of the category, see-through by `transparency` percent.
+/// Nothing for a category that is not shaded, or a polygon that only
+/// touches the parcel.
+pub fn fill_entities(zone: &Zone, kaek: &str, parcel: &[Vec<Point2>], transparency: u8) -> Vec<EntityType> {
+    let Some(shade) = zones::forest_shade(&zone.code).filter(|_| zone.kind == Kind::Forest) else {
+        return Vec::new();
+    };
+    let (layer, _) = zone_layer(zone.kind, &zone.code);
+    let [r, g, b] = shade_colour(shade);
+    let identity = fill_identity(&zone.identity(), kaek);
+    ktima_engine::clip::common(&zone.rings, parcel)
+        .into_iter()
+        .map(|piece| {
+            let mut e = Hatch::solid();
+            e.common.layer = layer.clone();
+            e.common.color = Color::from_rgb(r, g, b);
+            e.common.transparency = Transparency::from_percent(transparency.min(90) as f64 / 100.0);
+            // The outline of the piece first, then the holes in it.
+            for (i, ring) in piece.iter().enumerate() {
+                let mut path = if i == 0 { BoundaryPath::external() } else { BoundaryPath::new() };
+                path.add_edge(BoundaryEdge::Polyline(PolylineEdge::new(
+                    ring.iter().map(|p| Vector2::new(p[0], p[1])).collect(),
+                    true,
+                )));
+                e.add_path(path);
+            }
+            let mut record = ExtendedDataRecord::new(XDATA_APP);
+            record.add_value(XDataValue::String(KIND_ZONE_FILL.to_string()));
+            record.add_value(XDataValue::String(zone.code.clone()));
+            record.add_value(XDataValue::String(kaek.to_string()));
+            record.add_value(XDataValue::String(identity.clone()));
+            e.common.extended_data.upsert_record(record);
+            EntityType::Hatch(Box::new(e))
+        })
+        .collect()
+}
+
+/// The identities of the fills already in the drawing; see [`fill_identity`].
+pub fn fill_identities(entities: &[EntityType]) -> std::collections::HashSet<String> {
+    entities
+        .iter()
+        .filter_map(|entity| {
+            let record = entity.common().extended_data.get_record(XDATA_APP)?;
+            let strings: Vec<&str> = record
+                .values
+                .iter()
+                .filter_map(|v| match v {
+                    XDataValue::String(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .collect();
+            match strings[..] {
+                [KIND_ZONE_FILL, _, _, identity] => Some(identity.to_string()),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// The categories of the forest map over a parcel and the ground each takes
+/// of it, from the polygons drawn.
+pub fn forest_shares(parcel: &[Vec<Point2>], zones: &[DrawnZone]) -> Vec<zones::Share> {
+    let polygons: Vec<(&str, &[Vec<Point2>])> = zones
+        .iter()
+        .filter(|zone| zone.kind == Kind::Forest)
+        .map(|zone| (zone.code.as_str(), zone.rings.as_slice()))
+        .collect();
+    zones::forest_shares(parcel, &polygons)
+}
+
+/// A share of a parcel in a few words: `ΔΔ 35%`.
+pub fn share_words(share: &zones::Share, parcel_area: f64) -> String {
+    format!("{} {}", share.code, percent(share.area, parcel_area))
+}
+
+/// A part of a whole as a percentage: `35%`, `<1%`.
+pub fn percent(part: f64, whole: f64) -> String {
+    if whole <= 0.0 {
+        return "—".to_string();
+    }
+    match (part / whole * 100.0).min(100.0) {
+        p if p > 0.0 && p < 0.5 => "<1%".to_string(),
+        p => format!("{p:.0}%"),
     }
 }
 
 /// The entities that draw one zone: a closed polyline per ring, and, for a
 /// polygon of the forest map, its category written inside it.
 pub fn zone_entities(zone: &Zone) -> Vec<EntityType> {
-    let (layer, _) = zone_layer(zone.kind.theme());
+    let (layer, _) = zone_layer(zone.kind, &zone.code);
     let identity = zone.identity();
     let mut out: Vec<EntityType> = zone
         .rings
         .iter()
         .map(|ring| {
             let mut e = LwPolyline::new();
-            e.common.layer = layer.to_string();
+            e.common.layer = layer.clone();
             e.is_closed = true;
             e.vertices = ring
                 .iter()
@@ -228,7 +352,7 @@ pub fn zone_entities(zone: &Zone) -> Vec<EntityType> {
             let height = ((hi[0] - lo[0]) / 6.0).min((hi[1] - lo[1]) / 3.0).clamp(0.3, 4.0);
             let width = CHAR_WIDTH * height * zone.code.chars().count() as f64;
             let mut e = Text::new();
-            e.common.layer = layer.to_string();
+            e.common.layer = layer.clone();
             e.value = zone.code.clone();
             e.height = height;
             e.insertion_point = Vector3::new(at[0] - width / 2.0, at[1] - height / 2.0, 0.0);
@@ -487,11 +611,60 @@ mod tests {
     }
 
     #[test]
+    fn each_category_of_the_forest_map_has_a_layer_of_its_own() {
+        assert_eq!(zone_layer(Kind::Forest, "ΔΔ").0, "ΔΑΣΙΚΟΣ ΧΑΡΤΗΣ-ΔΔ");
+        assert_eq!(zone_layer(Kind::Forest, "").0, "ΔΑΣΙΚΟΣ ΧΑΡΤΗΣ");
+        assert_eq!(zone_layer(Kind::Forest, "Δ|Α*").0, "ΔΑΣΙΚΟΣ ΧΑΡΤΗΣ-ΔΑ", "nothing a layer name cannot hold");
+        assert_eq!(zone_layer(Kind::NaturaSpa, "GR2320012").0, "NATURA 2000");
+    }
+
+    #[test]
+    fn the_forest_map_is_filled_inside_the_parcel_only_and_only_where_it_is_shaded() {
+        // A parcel 0..10 square; the polygon covers x from 6 on.
+        let parcel = vec![vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]];
+        let zone = forest("ΔΔ", 6.0);
+        let fills = fill_entities(&zone, "060690203004", &parcel, 50);
+        assert_eq!(fills.len(), 1);
+        let EntityType::Hatch(hatch) = &fills[0] else { panic!("expected a fill") };
+        assert!(hatch.is_solid);
+        assert_eq!(hatch.common.layer, "ΔΑΣΙΚΟΣ ΧΑΡΤΗΣ-ΔΔ");
+        assert_eq!(hatch.common.color, Color::from_rgb(0, 120, 0));
+        assert_eq!(hatch.common.transparency, Transparency::from_percent(0.5));
+        assert_eq!(hatch.paths.len(), 1);
+        let BoundaryEdge::Polyline(edge) = &hatch.paths[0].edges[0] else { panic!("expected an outline") };
+        assert!(edge.is_closed);
+        // Cut to the parcel: nothing east of x = 10, nothing west of x = 6.
+        assert!(edge.vertices.iter().all(|v| v.x >= 6.0 - 1e-6 && v.x <= 10.0 + 1e-6 && v.y <= 10.0 + 1e-6));
+
+        // It is told from the fill of the same polygon in another parcel.
+        let identity = fill_identity(&zone.identity(), "060690203004");
+        assert_eq!(fill_identities(&fills), std::collections::HashSet::from([identity]));
+        assert!(fill_identities(&zone_entities(&zone)).is_empty());
+
+        // Never forest or grassland: no fill. Away from the parcel: none.
+        assert!(fill_entities(&forest("ΑΑ", 6.0), "x", &parcel, 50).is_empty());
+        assert!(fill_entities(&forest("ΠΑ", 6.0), "x", &parcel, 50).is_empty());
+        assert!(fill_entities(&forest("ΔΔ", 500.0), "x", &parcel, 50).is_empty());
+        // The darker the green, the more it is forest.
+        let green = |shade| shade_colour(shade)[1];
+        assert!(green(Shade::Forest) < green(Shade::ForestLost) && green(Shade::ForestLost) < green(Shade::ForestNew));
+    }
+
+    #[test]
+    fn a_share_is_told_as_a_percentage() {
+        assert_eq!(percent(35.2, 100.0), "35%");
+        assert_eq!(percent(0.2, 100.0), "<1%");
+        assert_eq!(percent(100.4, 100.0), "100%");
+        assert_eq!(percent(5.0, 0.0), "—");
+    }
+
+    #[test]
     fn a_forest_polygon_is_drawn_with_its_category_and_reads_back_as_itself() {
         let zone = forest("ΔΑ", 50.0);
         let entities = zone_entities(&zone);
         assert_eq!(entities.len(), 2);
-        assert_eq!(entities[0].common().layer, "ΔΑΣΙΚΟΣ ΧΑΡΤΗΣ");
+        assert_eq!(entities[0].common().layer, "ΔΑΣΙΚΟΣ ΧΑΡΤΗΣ-ΔΑ");
+        assert_eq!(entities[1].common().layer, "ΔΑΣΙΚΟΣ ΧΑΡΤΗΣ-ΔΑ");
         let EntityType::Text(t) = &entities[1] else {
             panic!("expected the category as text")
         };

@@ -8,6 +8,7 @@
 //! tested against saved answers.
 
 pub mod admin;
+pub mod clip;
 pub mod aerial;
 pub mod geom;
 pub mod geotiff;

@@ -19,6 +19,11 @@ pub struct Settings {
     pub endpoint: String,
     /// The most parcels one window may bring in.
     pub max_parcels: usize,
+    /// Whether the forest map is filled with colour inside the parcels.
+    pub forest_fill: bool,
+    /// How see-through the fill is, in percent: 0 hides what is under it,
+    /// 90 is barely there.
+    pub fill_transparency: u8,
 }
 
 impl Default for Settings {
@@ -29,6 +34,8 @@ impl Default for Settings {
             label: true,
             endpoint: service::DEFAULT_ENDPOINT.to_string(),
             max_parcels: 2000,
+            forest_fill: true,
+            fill_transparency: 50,
         }
     }
 }
@@ -81,8 +88,8 @@ pub fn save(settings: &Settings) -> Result<(), String> {
 
 fn render(s: &Settings) -> String {
     format!(
-        "layer={}\ntext_height={}\nlabel={}\nendpoint={}\nmax_parcels={}\n",
-        s.layer, s.text_height, s.label, s.endpoint, s.max_parcels
+        "layer={}\ntext_height={}\nlabel={}\nendpoint={}\nmax_parcels={}\nforest_fill={}\nfill_transparency={}\n",
+        s.layer, s.text_height, s.label, s.endpoint, s.max_parcels, s.forest_fill, s.fill_transparency
     )
 }
 
@@ -107,6 +114,12 @@ fn parse(text: &str) -> Settings {
                     s.max_parcels = n;
                 }
             }
+            "forest_fill" => s.forest_fill = value != "false",
+            "fill_transparency" => {
+                if let Some(t) = value.parse::<u8>().ok().filter(|t| *t <= 90) {
+                    s.fill_transparency = t;
+                }
+            }
             _ => {}
         }
     }
@@ -125,18 +138,22 @@ mod tests {
             label: false,
             endpoint: "https://example.test/q?a=b".into(),
             max_parcels: 300,
+            forest_fill: false,
+            fill_transparency: 35,
         };
         assert_eq!(parse(&render(&s)), s);
     }
 
     #[test]
     fn a_damaged_file_falls_back_to_defaults_field_by_field() {
-        let s = parse("layer=\ntext_height=-3\nendpoint=ftp://x\nmax_parcels=0\nnonsense\nlabel=false\n");
+        let s = parse("layer=\ntext_height=-3\nendpoint=ftp://x\nmax_parcels=0\nnonsense\nlabel=false\nfill_transparency=200\n");
         let d = Settings::default();
         assert_eq!(s.layer, d.layer);
         assert_eq!(s.text_height, d.text_height);
         assert_eq!(s.endpoint, d.endpoint);
         assert_eq!(s.max_parcels, d.max_parcels);
         assert!(!s.label);
+        assert_eq!(s.fill_transparency, d.fill_transparency);
+        assert!(s.forest_fill);
     }
 }
