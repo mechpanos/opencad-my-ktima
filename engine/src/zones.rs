@@ -217,6 +217,25 @@ pub fn forest_meaning(code: &str) -> Option<String> {
     Some(format!("παλαιά {}, σήμερα {}", letter(first)?, letter(second)?))
 }
 
+/// A category in a few words, for a narrow column: what the land was, an
+/// arrow, what it is. `None` for anything that is not a category.
+pub fn forest_change(code: &str) -> Option<String> {
+    // Short words: the column is a hand wide.
+    let letter = |c: char| match c {
+        'Δ' => Some("δασική"),
+        'Χ' => Some("χορτολιβαδική"),
+        'Α' => Some("άλλη"),
+        'Π' => Some("πράξη διοίκησης"),
+        _ => None,
+    };
+    let mut letters = code.chars();
+    let (then, now) = (letters.next()?, letters.next()?);
+    if letters.next().is_some() || now == 'Π' {
+        return None;
+    }
+    Some(format!("{} → {}", letter(then)?, letter(now)?))
+}
+
 /// How a category of the forest map is shown: by what the land is today,
 /// and by what it was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -351,6 +370,16 @@ mod tests {
         assert_eq!(forest_meaning("ΠΑ").as_deref(), Some("πράξη της διοίκησης· σήμερα άλλης μορφής"));
         assert_eq!(forest_meaning("??"), None);
         assert_eq!(forest_meaning(""), None);
+    }
+
+    #[test]
+    fn a_category_is_told_in_a_few_words_as_then_and_now() {
+        assert_eq!(forest_change("ΔΑ").as_deref(), Some("δασική → άλλη"));
+        assert_eq!(forest_change("ΧΔ").as_deref(), Some("χορτολιβαδική → δασική"));
+        assert_eq!(forest_change("ΠΑ").as_deref(), Some("πράξη διοίκησης → άλλη"));
+        assert_eq!(forest_change("ΑΠ"), None);
+        assert_eq!(forest_change("ΑΝ"), None);
+        assert_eq!(forest_change(""), None);
     }
 
     #[test]

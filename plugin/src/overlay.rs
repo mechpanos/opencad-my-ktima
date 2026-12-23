@@ -6,6 +6,8 @@ use std::collections::HashSet;
 use ktima_engine::geom::{self, Point2};
 use ktima_engine::zones::{self, Kind, Theme, Zone};
 
+use ocs_plugin_api::host::DrawOrderPlacement;
+
 use crate::draw::{self, Drawn};
 use crate::host::Host;
 
@@ -124,6 +126,11 @@ pub fn run(host: &Host, codes: Option<Vec<String>>, get: &dyn Fn(&str) -> Result
     let pieces = fills.len();
     let entities: Vec<_> = fills.into_iter().chain(new.iter().flat_map(|z| draw::zone_entities(z))).collect();
     host.add("Ζώνες γεωτεμαχίων", entities);
+    // A fill for a polygon that was already drawn comes after its outline:
+    // it is sent under the lines, where the others are.
+    if pieces > 0 && !already.is_empty() {
+        settle_fills(host);
+    }
 
     for parcel in &targets {
         host.info(&report(parcel, &found, &failed));
@@ -142,6 +149,83 @@ pub fn run(host: &Host, codes: Option<Vec<String>>, get: &dyn Fn(&str) -> Result
         ));
     }
     crate::panel::checked(targets.iter().map(|p| p.kaek.clone()), &failed);
+    // The answer is in the list, on the tab of the zones. A check of one
+    // parcel is about that parcel from here on.
+    if let [only] = targets.as_slice() {
+        crate::panel::move_to(&only.kaek);
+    }
+    crate::panel::reveal(host, crate::panel::TAB_ZONES);
+}
+
+/// Send every fill under the outlines and the labels: the colour tints
+/// what is beneath it and hides nothing drawn on top.
+fn settle_fills(host: &Host) {
+    let Some(entities) = host.tagged_entities(draw::XDATA_APP) else {
+        return;
+    };
+    let (fills, lines) = (draw::fill_handles(&entities), draw::line_handles(&entities));
+    if !fills.is_empty() && !lines.is_empty() {
+        host.draw_order(fills, DrawOrderPlacement::Under(lines));
+    }
+}
+
+/// Bring the fills of the forest map in line with the settings: none when
+/// the fill is turned off; otherwise one for every forest polygon over
+/// every parcel, as see-through as the setting says.
+pub fn recolour(host: &Host) {
+    let Some(entities) = host.tagged_entities(draw::XDATA_APP) else {
+        return;
+    };
+    let (fill, transparency) = {
+        let settings = crate::state::settings();
+        (settings.forest_fill, settings.fill_transparency)
+    };
+    if !fill {
+        let gone = host.remove("Χρώματα δασικού χάρτη", draw::fill_handles(&entities));
+        if gone > 0 {
+            host.info(&format!(
+                "My Ktima: τα χρώματα του δασικού χάρτη σβήστηκαν ({gone} τμήματα). Με το ίδιο σημάδι ξαναγίνονται."
+            ));
+        }
+        return;
+    }
+
+    let changed = host.update("Διαφάνεια δασικού χάρτη", draw::fills_with(&entities, transparency));
+
+    let parcels = draw::drawn(&entities);
+    let filled = draw::fill_identities(&entities);
+    let mut fills = Vec::new();
+    let mut layers: Vec<(String, u8)> = Vec::new();
+    for zone in draw::drawn_zones(&entities).iter().filter(|z| z.kind == Kind::Forest) {
+        for parcel in &parcels {
+            if filled.contains(&draw::fill_identity(&zone.identity, &parcel.kaek)) {
+                continue;
+            }
+            let pieces = draw::fill_entities_of_drawn(zone, &parcel.kaek, &parcel.rings, transparency);
+            if !pieces.is_empty() {
+                layers.push(draw::zone_layer(zone.kind, &zone.code));
+                fills.extend(pieces);
+            }
+        }
+    }
+    layers.sort();
+    layers.dedup();
+    for (layer, colour) in &layers {
+        host.ensure_layer_coloured(layer, *colour);
+    }
+    let added = host.add("Χρώματα δασικού χάρτη", fills);
+    if added > 0 {
+        settle_fills(host);
+    }
+    match (added, changed) {
+        (0, 0) => {}
+        (0, changed) => host.info(&format!(
+            "My Ktima: η διαφάνεια των χρωμάτων του δασικού χάρτη έγινε {transparency}% ({changed} τμήματα)."
+        )),
+        (added, _) => host.info(&format!(
+            "My Ktima: ο δασικός χάρτης χρωματίστηκε μέσα στα γεωτεμάχια ({added} τμήματα), με διαφάνεια {transparency}%."
+        )),
+    }
 }
 
 /// The boxes to ask the services for: one around all the parcels when they

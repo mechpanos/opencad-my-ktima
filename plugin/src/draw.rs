@@ -235,13 +235,40 @@ pub fn fill_identity(zone_identity: &str, kaek: &str) -> String {
 /// Nothing for a category that is not shaded, or a polygon that only
 /// touches the parcel.
 pub fn fill_entities(zone: &Zone, kaek: &str, parcel: &[Vec<Point2>], transparency: u8) -> Vec<EntityType> {
-    let Some(shade) = zones::forest_shade(&zone.code).filter(|_| zone.kind == Kind::Forest) else {
+    if zone.kind != Kind::Forest {
+        return Vec::new();
+    }
+    fills_of(&zone.identity(), &zone.code, &zone.rings, kaek, parcel, transparency)
+}
+
+/// The same fills for a forest polygon that is already in the drawing.
+pub fn fill_entities_of_drawn(
+    zone: &DrawnZone,
+    kaek: &str,
+    parcel: &[Vec<Point2>],
+    transparency: u8,
+) -> Vec<EntityType> {
+    if zone.kind != Kind::Forest {
+        return Vec::new();
+    }
+    fills_of(&zone.identity, &zone.code, &zone.rings, kaek, parcel, transparency)
+}
+
+fn fills_of(
+    zone_identity: &str,
+    code: &str,
+    rings: &[Vec<Point2>],
+    kaek: &str,
+    parcel: &[Vec<Point2>],
+    transparency: u8,
+) -> Vec<EntityType> {
+    let Some(shade) = zones::forest_shade(code) else {
         return Vec::new();
     };
-    let (layer, _) = zone_layer(zone.kind, &zone.code);
+    let (layer, _) = zone_layer(Kind::Forest, code);
     let [r, g, b] = shade_colour(shade);
-    let identity = fill_identity(&zone.identity(), kaek);
-    ktima_engine::clip::common(&zone.rings, parcel)
+    let identity = fill_identity(zone_identity, kaek);
+    ktima_engine::clip::common(rings, parcel)
         .into_iter()
         .map(|piece| {
             let mut e = Hatch::solid();
@@ -259,12 +286,52 @@ pub fn fill_entities(zone: &Zone, kaek: &str, parcel: &[Vec<Point2>], transparen
             }
             let mut record = ExtendedDataRecord::new(XDATA_APP);
             record.add_value(XDataValue::String(KIND_ZONE_FILL.to_string()));
-            record.add_value(XDataValue::String(zone.code.clone()));
+            record.add_value(XDataValue::String(code.to_string()));
             record.add_value(XDataValue::String(kaek.to_string()));
             record.add_value(XDataValue::String(identity.clone()));
             e.common.extended_data.upsert_record(record);
             EntityType::Hatch(Box::new(e))
         })
+        .collect()
+}
+
+/// Is this entity one of the fills of the forest map?
+fn is_fill(entity: &EntityType) -> bool {
+    entity.common().extended_data.get_record(XDATA_APP).is_some_and(|record| {
+        matches!(record.values.first(), Some(XDataValue::String(kind)) if kind == KIND_ZONE_FILL)
+    })
+}
+
+/// Every fill of the forest map in the drawing.
+pub fn fill_handles(entities: &[EntityType]) -> Vec<Handle> {
+    entities.iter().filter(|e| is_fill(e)).map(|e| e.common().handle).collect()
+}
+
+/// The fills that are not see-through by `transparency` percent, as they
+/// should be written back to be so.
+pub fn fills_with(entities: &[EntityType], transparency: u8) -> Vec<EntityType> {
+    let wanted = Transparency::from_percent(transparency.min(90) as f64 / 100.0);
+    entities
+        .iter()
+        .filter(|e| is_fill(e))
+        .filter_map(|entity| match entity {
+            EntityType::Hatch(hatch) if hatch.common.transparency != wanted => {
+                let mut changed = hatch.clone();
+                changed.common.transparency = wanted;
+                Some(EntityType::Hatch(changed))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every outline and label this add-on drew: what a fill goes under.
+pub fn line_handles(entities: &[EntityType]) -> Vec<Handle> {
+    entities
+        .iter()
+        .filter(|e| matches!(e, EntityType::LwPolyline(_) | EntityType::Text(_)))
+        .filter(|e| e.common().extended_data.get_record(XDATA_APP).is_some())
+        .map(|e| e.common().handle)
         .collect()
 }
 
@@ -664,6 +731,21 @@ mod tests {
         assert_eq!(fill_identities(&fills), std::collections::HashSet::from([identity]));
         assert!(fill_identities(&zone_entities(&zone)).is_empty());
         assert_eq!(fill_owners(&fills).values().collect::<Vec<_>>(), ["060690203004"]);
+
+        // Only fills are fills, and only one that differs is written back.
+        let mut all = zone_entities(&zone);
+        all.extend(fills.clone());
+        assert_eq!(fill_handles(&all).len(), 1);
+        assert_eq!(line_handles(&all).len(), 2, "the outline and the category written inside");
+        assert!(fills_with(&all, 50).is_empty());
+        let lighter = fills_with(&all, 80);
+        assert_eq!(lighter.len(), 1);
+        assert_eq!(lighter[0].common().transparency, Transparency::from_percent(0.8));
+
+        // A polygon read back from the drawing fills the same way.
+        let drawn = &drawn_zones(&zone_entities(&zone))[0];
+        let again = fill_entities_of_drawn(drawn, "060690203004", &parcel, 50);
+        assert_eq!(fill_identities(&again), fill_identities(&fills));
         assert!(fill_owners(&zone_entities(&zone)).is_empty());
 
         // Never forest or grassland: no fill. Away from the parcel: none.

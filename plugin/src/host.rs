@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use ocs_plugin_api::dialog::DialogValue;
 use ocs_plugin_api::host::acadrust::types::Color;
-use ocs_plugin_api::host::{EntityType, Handle, HostApi, LayerConfig, PluginRequestSender};
+use ocs_plugin_api::host::{DrawOrderPlacement, EntityType, Handle, HostApi, LayerConfig, PluginRequestSender};
 use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
 
 pub struct Host {
@@ -50,12 +50,26 @@ impl Host {
         self.sender.request(request).ok()
     }
 
+    /// Tell the user something: on the command line, and on the status
+    /// line of the list, which is where they are looking when they have
+    /// just pressed one of its buttons.
     pub fn info(&self, message: &str) {
         self.send(PluginRequest::PushInfo(message.to_string()));
+        crate::panel::status(self, message, false);
     }
 
+    /// Tell the user something went wrong, in the same two places.
     pub fn error(&self, message: &str) {
         self.send(PluginRequest::PushError(message.to_string()));
+        crate::panel::status(self, message, true);
+    }
+
+    /// Grey a button of the ribbon out, or bring it back.
+    pub fn ribbon_enabled(&self, tool: &str, enabled: bool) {
+        self.send(PluginRequest::SetRibbonEnabled {
+            tool_id: tool.to_string(),
+            enabled,
+        });
     }
 
     /// Make sure a layer exists. An existing layer is left exactly as it is.
@@ -134,6 +148,75 @@ impl Host {
         self.send(PluginRequest::SetDirty);
         self.send(PluginRequest::BumpGeometry);
         added
+    }
+
+    /// Change where entities draw among the others of the drawing.
+    pub fn draw_order(&self, handles: Vec<Handle>, placement: DrawOrderPlacement) -> bool {
+        matches!(
+            self.send(PluginRequest::SetDrawOrder { handles, placement }),
+            Some(PluginResponse::SetDrawOrderResult(Ok(())))
+        )
+    }
+
+    /// Add entities that belong under everything else — an image laid
+    /// under the drawing — as one undo step. Returns how many the host
+    /// took.
+    pub fn add_at_the_back(&self, label: &str, entities: Vec<EntityType>) -> usize {
+        if entities.is_empty() {
+            return 0;
+        }
+        self.send(PluginRequest::BeginUndoGroup {
+            label: label.to_string(),
+        });
+        let handles: Vec<Handle> = match self.send(PluginRequest::AddEntities(entities)) {
+            Some(PluginResponse::Handles(handles)) => handles.into_iter().filter(|h| !h.is_null()).collect(),
+            _ => Vec::new(),
+        };
+        if !handles.is_empty() {
+            self.draw_order(handles.clone(), DrawOrderPlacement::Back);
+        }
+        self.send(PluginRequest::EndUndoGroup);
+        self.send(PluginRequest::SetDirty);
+        self.send(PluginRequest::BumpGeometry);
+        handles.len()
+    }
+
+    /// Write entities that are already in the drawing back with what was
+    /// changed in them, as one undo step. Returns how many the host took.
+    pub fn update(&self, label: &str, entities: Vec<EntityType>) -> usize {
+        if entities.is_empty() {
+            return 0;
+        }
+        self.send(PluginRequest::BeginUndoGroup {
+            label: label.to_string(),
+        });
+        let done = match self.send(PluginRequest::UpdateEntities(entities)) {
+            Some(PluginResponse::Bools(taken)) => taken.iter().filter(|t| **t).count(),
+            _ => 0,
+        };
+        self.send(PluginRequest::EndUndoGroup);
+        self.send(PluginRequest::SetDirty);
+        self.send(PluginRequest::BumpGeometry);
+        done
+    }
+
+    /// Take entities out of the drawing, as one undo step. Returns how many
+    /// went.
+    pub fn remove(&self, label: &str, handles: Vec<Handle>) -> usize {
+        if handles.is_empty() {
+            return 0;
+        }
+        self.send(PluginRequest::BeginUndoGroup {
+            label: label.to_string(),
+        });
+        let done = match self.send(PluginRequest::RemoveEntities { handles }) {
+            Some(PluginResponse::Bools(gone)) => gone.iter().filter(|g| **g).count(),
+            _ => 0,
+        };
+        self.send(PluginRequest::EndUndoGroup);
+        self.send(PluginRequest::SetDirty);
+        self.send(PluginRequest::BumpGeometry);
+        done
     }
 
     /// The entities selected in the drawing, in the order they were

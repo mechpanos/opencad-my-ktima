@@ -14,13 +14,43 @@
 //! | `KTM_HELP` | opens the help window |
 
 use ocs_plugin_api::dialog::{DialogControl, DialogDef, DialogValue};
-use ocs_plugin_api::host::HostApi;
+use ocs_plugin_api::host::{Handle, HostApi};
 
 use ktima_engine::{kaek, service};
 
 use crate::pick::{Kind, Picker};
 use crate::state::{self, Settings};
 use crate::work::{self, Job};
+
+/// What the right-click menu of a parcel offers, as the host reads it: an
+/// id for each entry and what it says.
+pub const DECLARATIONS: &str = r#"{"context_menu":[
+{"id":"panel","label":"My Ktima: Στοιχεία γεωτεμαχίου"},
+{"id":"zones","label":"My Ktima: Έλεγχος ζωνών"},
+{"id":"plan","label":"My Ktima: Πολεοδομικά"},
+{"id":"background","label":"My Ktima: Υπόβαθρο…"}
+]}"#;
+
+/// The command each entry of the right-click menu stands for.
+const MENU: [(&str, &str); 4] = [
+    ("panel", "KTM_PANEL"),
+    ("zones", "KTM_ZONES"),
+    ("plan", "KTM_PLAN"),
+    ("background", "KTM_BG"),
+];
+
+/// Run the command a right-click menu entry stands for. The entities the
+/// menu was opened on are selected, so the command is about their parcel.
+pub fn from_menu(host: &mut dyn HostApi, id: &str, handles: &[Handle]) -> bool {
+    let Some((_, command)) = MENU.iter().find(|(entry, _)| *entry == id) else {
+        return false;
+    };
+    // The selection says the same; this holds even if it has moved on.
+    crate::host::remember(host);
+    crate::panel::sync(host);
+    crate::panel::follow(handles);
+    dispatch(host, command)
+}
 
 /// Route a command. False for anything that is not ours.
 pub fn dispatch(host: &mut dyn HostApi, cmd: &str) -> bool {
@@ -36,10 +66,11 @@ pub fn dispatch(host: &mut dyn HostApi, cmd: &str) -> bool {
     crate::host::remember(host);
     // A parcel selected in the drawing is the one a command is about: the
     // list moves to it before anything is asked of the list.
-    let (selected, moved) = crate::panel::follow(&host.selection());
-    if moved {
-        crate::panel::schedule();
-    }
+    crate::panel::sync(host);
+    let (selected, _) = crate::panel::follow(&host.selection());
+    // The panel is written from the same reading soon after: it never
+    // shows less than a command just worked from.
+    crate::panel::schedule();
     match name.as_str() {
         "KTM_PANEL" => crate::panel::show(host),
         "KTM_ZONES" => zones(host, tail, selected),
@@ -84,18 +115,7 @@ fn by_code(host: &mut dyn HostApi, tail: &str) {
         }
         return;
     }
-    let dialog = DialogDef::new("Γεωτεμάχιο με ΚΑΕΚ")
-        .with_control(DialogControl::InfoText {
-            text: "Ένας ή περισσότεροι ΚΑΕΚ, χωρισμένοι με κόμμα.".to_string(),
-            align_h: None,
-        })
-        .with_control(DialogControl::Text {
-            id: "kaek".to_string(),
-            label: "ΚΑΕΚ".to_string(),
-            default: String::new(),
-        })
-        .submit_label("Σχεδίαση")
-        .cancel_label("Άκυρο");
+    let dialog = kaek_dialog();
     crate::ask::ask(host, dialog, |answer, host| {
         let typed = match answer.get("kaek") {
             Some(DialogValue::Text(text)) => text.as_str(),
@@ -107,6 +127,28 @@ fn by_code(host: &mut dyn HostApi, tail: &str) {
             work::run_on(host, Job::Codes(codes));
         }
     });
+}
+
+/// The window that asks for the codes: it says what a code looks like, so
+/// that nobody has to look it up.
+fn kaek_dialog() -> DialogDef {
+    DialogDef::new("Λήψη γεωτεμαχίου με ΚΑΕΚ")
+        .width(460.0)
+        .with_control(DialogControl::Text {
+            id: "kaek".to_string(),
+            label: "ΚΑΕΚ".to_string(),
+            default: String::new(),
+        })
+        .with_control(DialogControl::InfoText {
+            text: "Τα 12 ψηφία του γεωτεμαχίου, με ή χωρίς κενά: 060690203004 ή 06 069 02 03 004. \
+                   Για περισσότερα γεωτεμάχια χωρίστε τους κωδικούς με κόμμα. Το γεωτεμάχιο σχεδιάζεται \
+                   στη θέση του, σε ΕΓΣΑ87."
+                .to_string(),
+            align_h: None,
+        })
+        .placeholder("kaek", "π.χ. 060690203004")
+        .submit_label("Σχεδίαση")
+        .cancel_label("Άκυρο")
 }
 
 /// The codes in what was typed, and what to tell the user about the rest
@@ -180,6 +222,15 @@ fn typed_points(tail: &str) -> Option<Vec<[f64; 2]>> {
 }
 
 fn pick(host: &mut dyn HostApi, kind: Kind) {
+    // Whoever pressed the button in the list is looking at the list: what
+    // to do next is said there too, not only on the command line.
+    crate::panel::say(
+        host,
+        match kind {
+            Kind::Point => "Κάντε κλικ μέσα στο γεωτεμάχιο, στο σχέδιο. Esc για άκυρο.",
+            Kind::Window => "Κάντε κλικ σε δύο απέναντι γωνίες, στο σχέδιο. Esc για άκυρο.",
+        },
+    );
     match host.plugin_request_sender() {
         Some(sender) => host.start_interactive(Box::new(Picker::new(kind, sender))),
         None => no_channel(host),
@@ -194,15 +245,20 @@ fn start(host: &mut dyn HostApi, job: Job) {
 }
 
 fn zones(host: &mut dyn HostApi, tail: &str, selected: Vec<String>) {
-    let codes = if tail.is_empty() && selected.is_empty() {
+    let codes = if ["ALL", "ΟΛΑ", "*"].contains(&tail.to_uppercase().as_str()) {
         None
     } else if tail.is_empty() {
-        // Parcels selected in the drawing are the ones meant.
-        host.push_info(&match selected.as_slice() {
-            [one] => format!("My Ktima: έλεγχος για το επιλεγμένο γεωτεμάχιο {one}."),
-            many => format!("My Ktima: έλεγχος για τα {} επιλεγμένα γεωτεμάχια.", many.len()),
-        });
-        Some(selected)
+        // Several parcels selected in the drawing are the ones meant;
+        // otherwise the active one, like every other button about a parcel.
+        match (selected.len(), crate::panel::picked()) {
+            (2.., _) => {
+                host.push_info(&format!("My Ktima: έλεγχος για τα {} επιλεγμένα γεωτεμάχια.", selected.len()));
+                Some(selected)
+            }
+            (_, Some(active)) => Some(vec![active]),
+            // No parcel at all: the check says so itself.
+            (_, None) => None,
+        }
     } else {
         let (codes, refused) = parse_codes(tail);
         for text in &refused {

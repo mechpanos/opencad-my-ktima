@@ -10,7 +10,6 @@
 
 use std::path::{Path, PathBuf};
 
-use ocs_plugin_api::dialog::{DialogControl, DialogDef, DialogValue};
 use ocs_plugin_api::host::HostApi;
 
 use ktima_engine::aerial::{self, Photo};
@@ -29,11 +28,10 @@ pub const LAYER: &str = "ΥΠΟΒΑΘΡΑ ΔΙΑΓΡΑΜΜΑΤΩΝ";
 pub const PHOTO_LAYER: &str = "ΥΠΟΒΑΘΡΑ ΑΕΡΟΦΩΤΟΓΡΑΦΙΩΝ";
 /// The folder, beside the drawing, the images are kept in.
 const FOLDER: &str = "MyKtima-υπόβαθρα";
-const PICK: &str = "ktm_background";
 
 /// Whether the old photographs cover a place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Covered {
+pub enum Covered {
     Yes,
     No,
     /// The service could not be asked.
@@ -42,19 +40,67 @@ enum Covered {
 
 /// One thing that can be laid under a parcel.
 #[derive(Debug, Clone, PartialEq)]
-enum Offer {
+pub enum Offer {
     Photo(Photo),
     Diagram(Background),
 }
 
-/// Everything on offer for a parcel, in the order it is numbered: the two
-/// photographs, always, then the diagrams.
-fn offers(diagrams: &[Background]) -> Vec<Offer> {
+impl Offer {
+    /// What tells this offer, once placed, from every other image of the
+    /// drawing.
+    fn identity(&self, rings: &[Vec<Point2>]) -> Option<String> {
+        match self {
+            Offer::Photo(photo) => aerial::frame(rings, *photo).map(|frame| aerial::identity(*photo, &frame)),
+            Offer::Diagram(diagram) => Some(diagram.url.clone()),
+        }
+    }
+}
+
+/// What the services said there is to lay under one parcel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Offers {
+    /// Whether the old flights reached the place.
+    pub old: Covered,
+    /// The diagrams of the decisions that cover it, or why they could not
+    /// be asked for.
+    pub diagrams: Result<Vec<Background>, String>,
+}
+
+impl Offers {
+    /// Everything on offer, in the order it is numbered: the two
+    /// photographs, always, then the diagrams.
+    pub fn list(&self) -> Vec<Offer> {
+        offers(self.diagrams.as_deref().unwrap_or(&[]))
+    }
+}
+
+/// The offers before anything is known of the diagrams: the photographs.
+pub fn offers(diagrams: &[Background]) -> Vec<Offer> {
     Photo::ALL.into_iter().map(Offer::Photo).chain(diagrams.iter().cloned().map(Offer::Diagram)).collect()
 }
 
-/// `KTM_BG [code] [number]`: say what there is to lay under a parcel and
-/// place what is chosen. A number chooses without the window.
+/// Ask the services what there is for the parcel around `at`. `known` are
+/// the diagrams a planning lookup already found for it, which need not be
+/// asked for again.
+pub fn look_up(at: Point2, known: Option<Vec<Background>>) -> Offers {
+    // One small tile says whether the old flights reached the place.
+    let old = match crate::http::download_if_there(&aerial::old_probe_url(at)) {
+        Ok(Some(_)) => Covered::Yes,
+        Ok(None) => Covered::No,
+        Err(_) => Covered::Unknown,
+    };
+    let diagrams = match known {
+        Some(diagrams) => Ok(diagrams),
+        None => crate::http::get(&planning::url(Source::Diagrams, at))
+            .and_then(|body| planning::parse(Source::Diagrams, &body).map_err(|e| e.to_string()))
+            .map(|hits| plan::backgrounds(&hits)),
+    };
+    Offers { old, diagrams }
+}
+
+/// `KTM_BG [code] [number]`: with a number, place that background outright;
+/// without, open the list on its backgrounds, where what there is for the
+/// parcel is told and chosen from.
 pub fn command(host: &mut dyn HostApi, code: Option<String>, number: Option<usize>) {
     let parcel = match crate::panel::chosen(code.as_deref()) {
         Ok(parcel) => parcel,
@@ -67,63 +113,47 @@ pub fn command(host: &mut dyn HostApi, code: Option<String>, number: Option<usiz
         host.push_error(&format!("My Ktima: το γεωτεμάχιο {} δεν έχει περίγραμμα.", parcel.kaek));
         return;
     };
-    // What a planning lookup already found for this parcel need not be
-    // asked for again. A lookup that fails costs the diagrams, not the
-    // photographs.
-    let diagrams = crate::panel::known_backgrounds(&parcel.kaek).unwrap_or_else(|| {
-        let found = crate::http::get(&planning::url(Source::Diagrams, at))
-            .and_then(|body| planning::parse(Source::Diagrams, &body).map_err(|e| e.to_string()));
-        match found {
-            Ok(hits) => plan::backgrounds(&hits),
-            Err(e) => {
-                host.push_error(&format!("My Ktima: {} — {e}", Source::Diagrams.name()));
-                Vec::new()
+    let Some(sender) = host.plugin_request_sender() else {
+        host.push_error(
+            "My Ktima: αυτή η έκδοση του προγράμματος δεν δίνει στο πρόσθετο δίαυλο για εργασία στο παρασκήνιο.",
+        );
+        return;
+    };
+    crate::panel::move_to(&parcel.kaek);
+    std::thread::spawn(move || {
+        let host = Host::new(sender);
+        let Some(number) = number else {
+            crate::panel::open_backgrounds(&host);
+            return;
+        };
+        // The photographs are always the first two; a diagram has to be
+        // asked for before it can be counted to.
+        let offer = match number {
+            1 | 2 => Some(Offer::Photo(Photo::ALL[number - 1])),
+            _ => {
+                let offers = look_up(at, crate::panel::known_backgrounds(&parcel.kaek));
+                if let Err(e) = &offers.diagrams {
+                    host.error(&format!("My Ktima: {} — {e}", Source::Diagrams.name()));
+                }
+                let list = offers.list();
+                if number > list.len() {
+                    host.error(&format!(
+                        "My Ktima: για το γεωτεμάχιο {} υπάρχουν {} υπόβαθρα· δεν υπάρχει το {number}.",
+                        parcel.kaek,
+                        list.len()
+                    ));
+                }
+                list.get(number - 1).cloned()
             }
+        };
+        if let Some(offer) = offer {
+            lay(&host, &offer, &parcel.kaek, &parcel.rings);
         }
     });
-    let offers = offers(&diagrams);
-    let (kaek, rings) = (parcel.kaek.clone(), parcel.rings.clone());
-
-    match number {
-        Some(number) if (1..=offers.len()).contains(&number) => {
-            let offer = offers[number - 1].clone();
-            match host.plugin_request_sender() {
-                Some(sender) => {
-                    std::thread::spawn(move || lay(&Host::new(sender), &offer, &kaek, &rings));
-                }
-                None => host.push_error(
-                    "My Ktima: αυτή η έκδοση του προγράμματος δεν δίνει στο πρόσθετο δίαυλο για εργασία στο παρασκήνιο.",
-                ),
-            }
-        }
-        Some(number) => host.push_error(&format!(
-            "My Ktima: για το γεωτεμάχιο {} υπάρχουν {} υπόβαθρα· δεν υπάρχει το {number}.",
-            parcel.kaek,
-            offers.len()
-        )),
-        None => {
-            // One small tile says whether the old flights reached the place.
-            let old = match crate::http::download_if_there(&aerial::old_probe_url(at)) {
-                Ok(Some(_)) => Covered::Yes,
-                Ok(None) => Covered::No,
-                Err(_) => Covered::Unknown,
-            };
-            let dialog = question(&parcel.kaek, &parcel.rings, &offers, old);
-            crate::ask::ask(host, dialog, move |answer, host| {
-                let index = match answer.get(PICK) {
-                    Some(DialogValue::Choice { index, .. }) => *index,
-                    _ => 0,
-                };
-                if let Some(offer) = offers.get(index) {
-                    lay(host, offer, &kaek, &rings);
-                }
-            })
-        }
-    }
 }
 
 /// Place what was chosen, over the network as it is.
-fn lay(host: &Host, offer: &Offer, kaek: &str, rings: &[Vec<Point2>]) {
+pub fn lay(host: &Host, offer: &Offer, kaek: &str, rings: &[Vec<Point2>]) {
     match offer {
         Offer::Photo(photo) => place_photo(host, *photo, kaek, rings, &crate::http::download_if_there),
         Offer::Diagram(diagram) => place(host, diagram, &crate::http::download),
@@ -137,63 +167,86 @@ fn metres(value: f64) -> String {
     text.trim_end_matches('0').trim_end_matches('.').replace('.', ",")
 }
 
-/// One line of the window's list.
-fn line(number: usize, offer: &Offer, rings: &[Vec<Point2>], old: Covered) -> String {
+/// The most a line of the list holds before it is cut: what fits the
+/// panel on one row.
+const LINE: usize = 46;
+
+/// One line of the list of what there is: short enough for one row.
+/// `placed` are the images already in the drawing, each by what tells it
+/// from the others; such a line ends in a tick.
+pub fn line(number: usize, offer: &Offer, rings: &[Vec<Point2>], old: Covered, placed: &[String]) -> String {
+    let text = match offer {
+        Offer::Photo(Photo::Old) if old == Covered::No => {
+            format!("{number}. {} · δεν υπάρχει εδώ", Photo::Old.title())
+        }
+        Offer::Photo(photo) => format!("{number}. {}", photo.title()),
+        // A diagram is known by the issue of the gazette its decision
+        // was published in, which is what its title opens with.
+        Offer::Diagram(diagram) if diagram.title.starts_with(" · ") => format!("{number}. Διάγραμμα{}", diagram.title),
+        Offer::Diagram(diagram) => format!("{number}. ΦΕΚ {}", diagram.title),
+    };
+    let mut line: String = text.chars().take(LINE).collect();
+    if text.chars().count() > LINE {
+        // Cut at the end of a part, where nothing looks cut off: the rest
+        // is told under the list. Failing that, in the middle of a word,
+        // and marked as cut.
+        match line.rfind(" · ") {
+            Some(at) => line.truncate(at),
+            None => line.push('…'),
+        }
+    }
+    if offer.identity(rings).is_some_and(|identity| placed.contains(&identity)) {
+        line.push_str(" ✓");
+    }
+    line
+}
+
+/// Everything about one offer, for the line under the list: what the short
+/// line had no room for.
+pub fn detail(offer: &Offer, rings: &[Vec<Point2>], old: Covered, placed: &[String]) -> String {
+    let here = offer.identity(rings).is_some_and(|identity| placed.contains(&identity));
+    let mark = if here { " Είναι ήδη στο σχέδιο." } else { "" };
     match offer {
         Offer::Photo(photo) => {
             let what = match (photo, old, aerial::frame(rings, *photo)) {
-                (Photo::Old, Covered::No, _) => "δεν υπάρχει για την περιοχή".to_string(),
+                (Photo::Old, Covered::No, _) => "δεν υπάρχει λήψη για την περιοχή".to_string(),
                 (_, _, Some(frame)) => {
                     let [across, up] = frame.size();
-                    let size = format!("{} μ./pixel, {across:.0} × {up:.0} μ.", metres(frame.pixel[0]));
-                    match (photo, old) {
-                        (Photo::Old, Covered::Unknown) => format!("{size} (δεν επιβεβαιώθηκε ότι υπάρχει)"),
-                        _ => size,
-                    }
+                    format!(
+                        "{} μ./pixel, {across:.0} × {up:.0} μ. γύρω από το γεωτεμάχιο",
+                        metres(frame.pixel[0])
+                    )
                 }
                 (_, _, None) => String::new(),
             };
-            format!("{number}. {} — Κτηματολόγιο, {what}", photo.title())
+            let source = match photo {
+                Photo::Recent => "έγχρωμη",
+                Photo::Old => "ασπρόμαυρη",
+            };
+            format!("{} του Κτηματολογίου, {source}: {what}.{mark}", photo.title())
         }
-        Offer::Diagram(diagram) => format!("{number}. Διάγραμμα: {}", diagram.title),
+        Offer::Diagram(diagram) => format!("Διάγραμμα απόφασης {}.{mark}", diagram.title),
     }
 }
 
-/// What there is for the parcel, in a sentence.
-fn summary(offers: &[Offer], old: Covered) -> String {
-    let diagrams = offers.iter().filter(|offer| matches!(offer, Offer::Diagram(_))).count();
-    let old = match old {
-        Covered::Yes => "αεροφωτογραφία 1945–1960: υπάρχει",
-        Covered::No => "αεροφωτογραφία 1945–1960: δεν υπάρχει για την περιοχή",
-        Covered::Unknown => "αεροφωτογραφία 1945–1960: η υπηρεσία δεν απάντησε",
+/// What there is for the parcel, in a sentence: `None` while the services
+/// have not answered yet.
+pub fn summary(kaek: &str, offers: Option<&Offers>) -> String {
+    let Some(offers) = offers else {
+        return format!("Αναζήτηση υποβάθρων για το {kaek}…");
     };
-    let diagrams = match diagrams {
-        0 => "γεωαναφερμένα διαγράμματα αποφάσεων: κανένα".to_string(),
-        n => format!("γεωαναφερμένα διαγράμματα αποφάσεων: {n}"),
+    let photos = match offers.old {
+        Covered::Yes => "αεροφωτογραφία πρόσφατη και 1945–1960",
+        Covered::No => "αεροφωτογραφία πρόσφατη (παλαιά δεν υπάρχει εδώ)",
+        Covered::Unknown => "αεροφωτογραφία πρόσφατη (για την παλαιά η υπηρεσία δεν απάντησε)",
     };
-    format!("Για το γεωτεμάχιο υπάρχουν — αεροφωτογραφία πρόσφατης λήψης: υπάρχει · {old} · {diagrams}.")
-}
-
-/// The window that says what there is and asks which.
-fn question(kaek: &str, rings: &[Vec<Point2>], offers: &[Offer], old: Covered) -> DialogDef {
-    let info = |text: String| DialogControl::InfoText { text, align_h: None };
-    DialogDef::new(format!("Υπόβαθρο — {kaek}"))
-        .width(680.0)
-        .with_control(info(summary(offers, old)))
-        .with_control(DialogControl::Choice {
-            id: PICK.to_string(),
-            label: "Υπόβαθρο".to_string(),
-            options: offers.iter().enumerate().map(|(i, offer)| line(i + 1, offer, rings, old)).collect(),
-            default_index: 0,
-        })
-        .with_control(info(
-            "Η αεροφωτογραφία κόβεται γύρω από το γεωτεμάχιο. Τα διαγράμματα είναι από το πιο λεπτομερές· \
-             το RMS είναι το σφάλμα της γεωαναφοράς τους: όσο μικρότερο, τόσο καλύτερα κάθεται το \
-             διάγραμμα στο σχέδιο."
-                .to_string(),
-        ))
-        .submit_label("Τοποθέτηση")
-        .cancel_label("Άκυρο")
+    let diagrams = match &offers.diagrams {
+        Ok(diagrams) if diagrams.is_empty() => "κανένα διάγραμμα απόφασης".to_string(),
+        Ok(diagrams) if diagrams.len() == 1 => "1 διάγραμμα απόφασης".to_string(),
+        Ok(diagrams) => format!("{} διαγράμματα αποφάσεων", diagrams.len()),
+        Err(e) => format!("τα διαγράμματα αποφάσεων δεν διαβάστηκαν ({e})"),
+    };
+    format!("Για το {kaek}: {photos} · {diagrams}.")
 }
 
 /// How many tiles are fetched at a time.
@@ -415,7 +468,7 @@ fn put(
 
     host.ensure_layer(layer);
     let entity = draw::background_entity(&path.to_string_lossy(), placement, layer, identity);
-    if host.add(undo_label, vec![entity]) != 1 {
+    if host.add_at_the_back(undo_label, vec![entity]) != 1 {
         host.error(&format!(
             "My Ktima: το πρόγραμμα δεν δέχτηκε την εικόνα — πιθανότατα δεν διαβάζει τη μορφή της. \
              Το αρχείο έμεινε στο {}",
@@ -511,42 +564,61 @@ mod tests {
         assert_eq!(all[1], Offer::Photo(Photo::Old));
         assert_eq!(all[3], Offer::Diagram(diagram("b")));
         assert_eq!(offers(&[]).len(), 2, "a parcel with no diagrams still has its photographs");
+        // Diagrams that could not be asked for cost the diagrams, not the photographs.
+        let failed = Offers { old: Covered::Yes, diagrams: Err("x".into()) };
+        assert_eq!(failed.list().len(), 2);
     }
 
     #[test]
-    fn the_window_says_what_there_is_for_the_parcel() {
-        let all = offers(&[diagram("Ρυμοτομικό 1:1000")]);
-        let dialog = question("060690203004", &field(), &all, Covered::No);
-        let texts: Vec<&str> = dialog
-            .rows
-            .iter()
-            .flat_map(|row| &row.controls)
-            .filter_map(|c| match c {
-                DialogControl::InfoText { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert!(texts[0].contains("πρόσφατης λήψης: υπάρχει"));
-        assert!(texts[0].contains("1945–1960: δεν υπάρχει"));
-        assert!(texts[0].contains("διαγράμματα αποφάσεων: 1"));
-        let options = dialog
-            .rows
-            .iter()
-            .flat_map(|row| &row.controls)
-            .find_map(|c| match c {
-                DialogControl::Choice { options, .. } => Some(options.clone()),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(options.len(), 3);
-        assert!(options[0].starts_with("1. Αεροφωτογραφία πρόσφατης λήψης — Κτηματολόγιο, 0,25 μ./pixel, 100 × 120 μ."), "{}", options[0]);
-        assert!(options[1].ends_with("δεν υπάρχει για την περιοχή"), "{}", options[1]);
-        assert_eq!(options[2], "3. Διάγραμμα: Ρυμοτομικό 1:1000");
+    fn the_list_says_what_there_is_for_the_parcel_and_what_is_already_placed() {
+        let long = "483Δ/1993 · 1:500 · RMS 0.62 μ. · Τροποποίηση σχεδίου πόλεως Πύργου Ν. Ηλείας";
+        let found = Offers { old: Covered::No, diagrams: Ok(vec![diagram(long)]) };
+        let all = found.list();
+        let lines: Vec<String> =
+            all.iter().enumerate().map(|(i, offer)| line(i + 1, offer, &field(), found.old, &[])).collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "1. Αεροφωτογραφία πρόσφατης λήψης");
+        assert_eq!(lines[1], "2. Αεροφωτογραφία 1945–1960 · δεν υπάρχει εδώ");
+        // A long title is cut at the end of a part, to fit one row.
+        assert_eq!(lines[2], "3. ΦΕΚ 483Δ/1993 · 1:500 · RMS 0.62 μ.");
+        assert!(lines.iter().all(|l| l.chars().count() <= LINE + 3), "{lines:?}");
+        assert_eq!(line(2, &Offer::Photo(Photo::Old), &field(), Covered::Yes, &[]), "2. Αεροφωτογραφία 1945–1960");
 
-        assert!(summary(&offers(&[]), Covered::Yes).contains("1945–1960: υπάρχει"));
-        assert!(summary(&offers(&[]), Covered::Yes).contains("διαγράμματα αποφάσεων: κανένα"));
-        assert!(line(2, &Offer::Photo(Photo::Old), &field(), Covered::Yes).contains("1 μ./pixel"));
-        assert!(line(2, &Offer::Photo(Photo::Old), &field(), Covered::Unknown).contains("δεν επιβεβαιώθηκε"));
+        // What the row has no room for is told under the list.
+        assert_eq!(
+            detail(&all[0], &field(), found.old, &[]),
+            "Αεροφωτογραφία πρόσφατης λήψης του Κτηματολογίου, έγχρωμη: 0,25 μ./pixel, 100 × 120 μ. γύρω από το γεωτεμάχιο."
+        );
+        assert!(detail(&all[1], &field(), found.old, &[]).contains("δεν υπάρχει λήψη για την περιοχή"));
+        assert!(detail(&all[1], &field(), Covered::Yes, &[]).contains("ασπρόμαυρη: 1 μ./pixel"));
+        assert_eq!(detail(&all[2], &field(), found.old, &[]), format!("Διάγραμμα απόφασης {long}."));
+
+        // An image of the drawing is told by its window or its address.
+        let recent = aerial::identity(Photo::Recent, &aerial::frame(&field(), Photo::Recent).unwrap());
+        let placed = [recent, format!("https://example.test/{long}.tif")];
+        assert!(line(1, &all[0], &field(), found.old, &placed).ends_with(" ✓"));
+        assert!(!line(2, &all[1], &field(), found.old, &placed).contains('✓'));
+        assert!(line(3, &all[2], &field(), found.old, &placed).ends_with("μ. ✓"));
+        // A title with no part to cut at is cut where the row ends, and says so.
+        let endless = Offer::Diagram(diagram(&"Α".repeat(80)));
+        let cut = line(4, &endless, &field(), found.old, &[]);
+        assert!(cut.ends_with('…') && cut.chars().count() == LINE + 1, "{cut}");
+        assert!(detail(&all[0], &field(), found.old, &placed).ends_with("Είναι ήδη στο σχέδιο."));
+    }
+
+    #[test]
+    fn what_there_is_is_summed_up_in_a_sentence() {
+        assert_eq!(summary("060690203004", None), "Αναζήτηση υποβάθρων για το 060690203004…");
+        let found = Offers { old: Covered::Yes, diagrams: Ok(vec![diagram("a"), diagram("b")]) };
+        assert_eq!(
+            summary("060690203004", Some(&found)),
+            "Για το 060690203004: αεροφωτογραφία πρόσφατη και 1945–1960 · 2 διαγράμματα αποφάσεων."
+        );
+        let none = Offers { old: Covered::No, diagrams: Ok(Vec::new()) };
+        assert!(summary("x", Some(&none)).contains("παλαιά δεν υπάρχει εδώ"));
+        assert!(summary("x", Some(&none)).contains("κανένα διάγραμμα απόφασης"));
+        let failed = Offers { old: Covered::Unknown, diagrams: Err("HTTP 500".into()) };
+        assert!(summary("x", Some(&failed)).contains("δεν διαβάστηκαν (HTTP 500)"));
     }
 
     #[test]

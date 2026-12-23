@@ -56,7 +56,7 @@ pub fn run(host: &Host, code: Option<String>, get: &dyn Fn(&str) -> Result<Strin
                 .to_string(),
             (None, n) => format!(
                 "My Ktima: το σχέδιο έχει {n} γεωτεμάχια. Δώστε ποιο: KTM_PLAN ΚΑΕΚ, \
-                 ή διαλέξτε το στη λίστα και πατήστε «Πολεοδομικά»."
+                 ή κάντε κλικ πάνω του στο σχέδιο και ζητήστε ξανά."
             ),
         });
         return;
@@ -83,7 +83,7 @@ pub fn run(host: &Host, code: Option<String>, get: &dyn Fn(&str) -> Result<Strin
     let rules: Vec<&Hit> = hits.iter().filter(|h| h.source != Source::Diagrams).collect();
     let documents = documents(&hits);
     host.info(&format!(
-        "My Ktima: {} — {}. Τα αποτελέσματα είναι στη λίστα, στον πίνακα «Πολεοδομικά στοιχεία».",
+        "My Ktima: {} — {}. Η απάντηση είναι στην καρτέλα «Πολεοδομικά» της λίστας.",
         parcel.kaek,
         match (rules.len(), documents.len()) {
             (0, 0) => "δεν βρέθηκαν πολεοδομικά στοιχεία".to_string(),
