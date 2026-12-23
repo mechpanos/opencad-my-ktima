@@ -710,7 +710,7 @@ dependencies = [
 
 [[package]]
 name = "ktima-engine"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "i_overlay",
  "serde_json",
@@ -809,7 +809,7 @@ dependencies = [
 
 [[package]]
 name = "ocs-myktima"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "jpeg-decoder",
  "jpeg-encoder",
