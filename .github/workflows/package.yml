@@ -121,7 +121,15 @@ jobs:
         shell: bash
         run: |
           api=$(grep -m1 -oE 'pub const API_VERSION: u32 = [0-9]+' OpenCADStudio/crates/ocs_plugin_api/src/manifest.rs | grep -oE '[0-9]+$')
-          schema=$(sed -n 's/.*"wire_schema":"\([^"]*\)".*/\1/p' my-ktima/target/release/build/ocs_plugin_api-*/out/version_info.json | head -1)
+          # The interface crate's build writes the fingerprint among its
+          # outputs. Where under `target` those lie depends on the cargo of
+          # the day, so the file is looked for, not named.
+          info=$(find my-ktima/target -name version_info.json -path '*ocs_plugin_api*' | head -1)
+          echo "version information of the host's interface crate: ${info:-not found}"
+          schema=""
+          if [ -n "$info" ]; then
+            schema=$(sed -n 's/.*"wire_schema":"\([^"]*\)".*/\1/p' "$info" | head -1)
+          fi
           echo "host interface version: $api, wire schema: $schema"
           if [ -z "$api" ] || [ -z "$schema" ]; then
             echo "::error::the host's interface version or wire schema could not be read; a release without them is not one the editor can match"
