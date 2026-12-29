@@ -33,9 +33,14 @@ jobs:
           test -n "$ref"
           echo "newest host release: $ref"
 
-          # Published already? Release tags end in `-ocs<host version>`.
-          if gh release list -R "$GITHUB_REPOSITORY" --limit 200 --json tagName --jq '.[].tagName' \
-              | grep -qxE ".*-ocs${ref#v}"; then
+          # Published already? A release says in its title which release of
+          # the editor it is for: `My Ktima 2026.53.0 — Open CAD Studio 2026.53`.
+          # Only releases numbered after the editor count (`v2026.53.0`):
+          # the earlier ones are not ones the editor updates to by itself.
+          host=$(printf '%s' "${ref#v}" | sed 's/[.]/\\./g')
+          if gh release list -R "$GITHUB_REPOSITORY" --limit 500 --json tagName,name \
+              --jq '.[] | select(.tagName | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")) | .name' \
+              | grep -qE -- "Open CAD Studio ${host}\$"; then
             echo "already published for $ref"
             exit 0
           fi

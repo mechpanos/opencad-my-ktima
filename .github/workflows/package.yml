@@ -2,8 +2,19 @@
 # as a GitHub Release that the editor's Plugin Manager can install from.
 #
 # A plugin is accepted only by the host it was built for: the host checks
-# the plugin interface version and the drawing codec. So every release of
-# the editor needs a release of the plugin of its own, named after it.
+# the shape of the data the two exchange. So every release of the editor
+# needs a release of the plugin of its own.
+#
+# The editor takes a plugin along when it is updated itself, if the plugin's
+# releases are named the way it reads them:
+#
+# - The tag is a plain version number, and a later release has a higher one.
+#   The plugin's number is the editor's — `v2026.53.0` is the build for Open
+#   CAD Studio 2026.53 — with a last figure that counts the plugin's own
+#   releases for that editor. A release of the editor is a higher number, and
+#   so is a fix of the plugin.
+# - The `plugin.toml` of the release names the `wire_schema` it was built
+#   for, which is how the editor tells the release that fits it.
 name: Package
 # `Follow host releases` finds the runs of a release by this name.
 run-name: Package for ${{ inputs.ocs_ref }}
@@ -14,7 +25,7 @@ on:
       ocs_ref:
         description: "Open CAD Studio release to build for (a tag of HakanSeven12/OpenCADStudio)"
         required: true
-        default: "v2026.49"
+        default: "v2026.53"
       publish:
         description: "Publish the build as a GitHub Release"
         type: boolean
@@ -24,7 +35,37 @@ permissions:
   contents: write
 
 jobs:
+  # The number this build is released under. It is settled once, before
+  # anything is built, so that a job run again publishes under the same one.
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.number.outputs.version }}
+    steps:
+      - id: number
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OCS_REF: ${{ inputs.ocs_ref }}
+        run: |
+          host="${OCS_REF#v}"
+          year=$(echo "$host" | cut -d. -f1)
+          week=$(echo "$host" | cut -d. -f2)
+          if ! [[ "$year" =~ ^[0-9]+$ && "$week" =~ ^[0-9]+$ ]]; then
+            echo "::error::'$OCS_REF' is not a release of the editor as this workflow reads them (v<year>.<week>)"
+            exit 1
+          fi
+          # A version number has no leading zeros: week 01 is 1.
+          week=$((10#$week))
+          # One past the last release for this editor; 0 for the first.
+          last=$(gh release list -R "$GITHUB_REPOSITORY" --limit 500 --json tagName --jq '.[].tagName' \
+            | grep -E "^v${year}\.${week}\.[0-9]+$" | sed -E 's/.*\.//' | sort -n | tail -1 || true)
+          if [ -n "$last" ]; then patch=$((last + 1)); else patch=0; fi
+          echo "version=${year}.${week}.${patch}" >> "$GITHUB_OUTPUT"
+          echo "releasing as ${year}.${week}.${patch} for Open CAD Studio ${host}"
+
   build:
+    needs: plan
     strategy:
       fail-fast: false
       matrix:
@@ -41,6 +82,8 @@ jobs:
             library: libocs_myktima.dylib
             asset: opencad.myktima-macos-aarch64.dylib
     runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
     steps:
       # The plugin names the interface crate by a path beside its own folder.
       - uses: actions/checkout@v4
@@ -54,16 +97,14 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      # The manifest must state the interface version of the host built for.
-      - name: Match the manifest to the host
+      # The library says its own version; it is the one it is released under.
+      - name: Number the build
         shell: bash
         run: |
-          api=$(grep -m1 -oE 'pub const API_VERSION: u32 = [0-9]+' OpenCADStudio/crates/ocs_plugin_api/src/manifest.rs | grep -oE '[0-9]+$')
-          echo "host interface version: $api"
           # `sed -i` differs between GNU and BSD; write through a copy.
-          sed -E "s/^api_version = [0-9]+/api_version = $api/" my-ktima/plugin.toml > plugin.toml.new
-          mv plugin.toml.new my-ktima/plugin.toml
-          grep -n api_version my-ktima/plugin.toml
+          sed -E "s/^version = \"[^\"]+\"/version = \"$VERSION\"/" my-ktima/Cargo.toml > Cargo.toml.new
+          mv Cargo.toml.new my-ktima/Cargo.toml
+          grep -n '^version = ' my-ktima/Cargo.toml
 
       - name: Test
         working-directory: my-ktima
@@ -73,26 +114,43 @@ jobs:
         working-directory: my-ktima
         run: cargo build --release -p ocs-myktima
 
+      # The manifest of the release states what the library was built for:
+      # the interface version of the host, and the fingerprint of the data
+      # the two exchange, as the host's interface crate worked it out.
       - name: Stage
         shell: bash
         run: |
+          api=$(grep -m1 -oE 'pub const API_VERSION: u32 = [0-9]+' OpenCADStudio/crates/ocs_plugin_api/src/manifest.rs | grep -oE '[0-9]+$')
+          schema=$(sed -n 's/.*"wire_schema":"\([^"]*\)".*/\1/p' my-ktima/target/release/build/ocs_plugin_api-*/out/version_info.json | head -1)
+          echo "host interface version: $api, wire schema: $schema"
+          if [ -z "$api" ] || [ -z "$schema" ]; then
+            echo "::error::the host's interface version or wire schema could not be read; a release without them is not one the editor can match"
+            exit 1
+          fi
           mkdir -p staged
           cp "my-ktima/target/release/${{ matrix.library }}" "staged/${{ matrix.asset }}"
-          cp my-ktima/plugin.toml staged/plugin.toml
+          awk -v version="$VERSION" -v api="$api" -v schema="$schema" '
+            /^version = /     { print "version = \"" version "\""; next }
+            /^wire_schema = / { next }
+            /^api_version = / { print "api_version = " api; print "wire_schema = \"" schema "\""; next }
+            { print }
+          ' my-ktima/plugin.toml > staged/plugin.toml
+          grep -nE '^(version|api_version|wire_schema) = ' staged/plugin.toml
+          test "$(grep -cE '^(version|api_version|wire_schema) = ' staged/plugin.toml)" = 3
           ls -la staged
 
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
           path: staged
+          overwrite: true
 
   release:
-    needs: build
+    needs: [plan, build]
     # A platform that failed to build is left out; the others are published.
-    if: ${{ always() && inputs.publish }}
+    if: ${{ always() && inputs.publish && needs.plan.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -101,9 +159,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           OCS_REF: ${{ inputs.ocs_ref }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
-          version=$(grep -m1 -oE '^version = "[^"]+"' plugin.toml | cut -d'"' -f2)
-          tag="v${version}-ocs${OCS_REF#v}"
+          tag="v${VERSION}"
           mkdir assets
           cp artifacts/*/opencad.myktima-* assets/
           # Every platform staged the same manifest; one copy is published.
@@ -111,12 +169,19 @@ jobs:
           ls -la assets
           test -n "$(ls assets/opencad.myktima-* 2>/dev/null)"
           cat > notes.md <<NOTES
-          My Ktima ${version} για το **Open CAD Studio ${OCS_REF#v}**.
+          My Ktima ${VERSION} για το **Open CAD Studio ${OCS_REF#v}**.
 
-          Η έκδοση αυτή φορτώνει μόνο στο Open CAD Studio ${OCS_REF#v}. Για άλλη έκδοση του προγράμματος διαλέξτε την αντίστοιχη έκδοση του προσθέτου.
+          Η έκδοση αυτή φορτώνει μόνο στο Open CAD Studio ${OCS_REF#v}. Το πρόγραμμα την παίρνει μόνο του στην πρώτη εκκίνηση μετά από ενημέρωσή του· αλλιώς, από τον Plugin Manager (Διαχείριση προσθέτων).
 
-          Εγκατάσταση: Plugin Manager (Διαχείριση προσθέτων) → Add from GitHub (Προσθήκη από το GitHub) → \`${GITHUB_REPOSITORY}\`. Αναλυτικά στο README.
+          Πρώτη εγκατάσταση: Plugin Manager (Διαχείριση προσθέτων) → Add from GitHub (Προσθήκη από το GitHub) → \`${GITHUB_REPOSITORY}\`. Αναλυτικά στο README.
           NOTES
           sed -i 's/^          //' notes.md
-          gh release delete "$tag" --yes --cleanup-tag 2>/dev/null || true
-          gh release create "$tag" assets/* --title "My Ktima ${version} — Open CAD Studio ${OCS_REF#v}" --notes-file notes.md
+          # A job run again — a platform that had no runner the first time —
+          # adds to the release that is there; it does not take it away from
+          # under whoever is installing it.
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$tag" assets/* -R "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$tag" assets/* -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "My Ktima ${VERSION} — Open CAD Studio ${OCS_REF#v}" --notes-file notes.md
+          fi

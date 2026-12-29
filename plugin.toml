@@ -8,8 +8,11 @@ license = "GPL-3.0-only"
 repository = "mechpanos/opencad-my-ktima"
 
 [opencad]
-# Keep in sync with the host's `ocs_plugin_api::API_VERSION` the library was
-# built against.
+# The interface version of the host the library was built against. The
+# `Package` workflow writes the real one into the manifest of each release,
+# with the release's version number above and, under this line, the
+# `wire_schema` of that host — which is how the editor finds the release
+# that fits it when it is updated itself.
 api_version = 33
 ribbon_order = 45
 command_prefixes = ["KTM_"]
